@@ -13,3 +13,4 @@ frontend/dist/
 .pytest_cache/
 evals/results.json
 scratch/
+.neon
