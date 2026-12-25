@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Twiggy Genie — AI Food Delivery & Remote MCP Platform
 
 Twiggy Genie is a full-stack AI food ordering platform across 6 Indian cities (**Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai**), built with:
@@ -169,3 +170,6 @@ All 11 unit and integration tests verify per-user isolation, strict allergen/cit
 1. Provision a PostgreSQL database (Neon or Supabase) and set `DATABASE_URL` (`psycopg2-binary` is included in `backend/requirements.txt`).
 2. Set `PUBLIC_BASE_URL` (e.g., `https://twiggy-genie.onrender.com`), `GEMINI_API_KEY`, and a strong random `JWT_SECRET`.
 3. Deploy using [render.yaml](render.yaml) or [Procfile](Procfile) (`uvicorn backend.main:app --host 0.0.0.0 --port $PORT`).
+=======
+# Twiggy
+>>>>>>> 751e1a5c5f7c08f2d89a1fbc1f176741d2a8dc1c
