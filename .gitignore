@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+node_modules/
+frontend/dist/
+.pytest_cache/
+evals/results.json
+scratch/
