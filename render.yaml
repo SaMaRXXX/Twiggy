@@ -2,9 +2,10 @@ services:
   - type: web
     name: twiggy-genie
     runtime: python
+    plan: free
     buildCommand: |
       pip install -r backend/requirements.txt
-      cd frontend && npm install && npm run build
+      cd frontend && npm install --include=dev && npm run build
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: GEMINI_API_KEY
