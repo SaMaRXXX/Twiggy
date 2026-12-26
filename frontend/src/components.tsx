@@ -108,6 +108,12 @@ export function summarizeToolTrace(tc: ToolTraceItem): string {
   if (tc.tool === "cancel_order") {
     return "Order cancelled";
   }
+  if (tc.tool === "record_chat_constraints") {
+    const al = Array.isArray(res.recorded_allergens) ? res.recorded_allergens.join(", ") : "";
+    const dt = res.recorded_diet ? String(res.recorded_diet) : "";
+    const parts = [dt ? `diet: ${dt}` : "", al ? `blocked: ${al}` : ""].filter(Boolean);
+    return parts.length ? `Saved (${parts.join("; ")})` : "Recorded safety constraints";
+  }
   return "Completed";
 }
 

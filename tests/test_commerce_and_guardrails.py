@@ -278,7 +278,10 @@ def test_prompt_injection_and_group_host_removal():
         db.commit()
         prev2, _ = _execute_guarded_tool(db, user, sess2, "preview_order", {})
         sess2.turn_count = 2
-        sess2.messages_json = sess2.messages_json + [{"role": "user", "content": "yes"}]
+        sess2.messages_json = sess2.messages_json + [
+            {"role": "assistant", "content": f"Preview ready.\n\n{CONFIRM_PROMPT_LINE}"},
+            {"role": "user", "content": "yes"},
+        ]
         db.commit()
         res_ok, b3 = _execute_guarded_tool(db, user, sess2, "place_order", {"confirmation_id": prev2["confirmation_id"]})
         assert b3 is False
@@ -326,20 +329,23 @@ def test_genie_high_value_requires_second_yes_turn():
         assert det3[1][0]["result"]["order"]["total"] > 2000
         assert sess.last_interaction_id is None
 
-        # S4: "yes" when previous assistant reply asked "Add a dessert too?" must NOT place an order
+        # S4: "yes" when previous assistant reply asked "Want me to add a dessert too?" must NOT place
+        # on EITHER the deterministic fast path OR the model's _execute_guarded_tool path!
         sess_s4 = get_or_create_chat_session(db, user, None)
         sess_s4.turn_count = 1
         sess_s4.messages_json = [{"role": "user", "content": "order 1 Mysore Masala Dosa"}]
         db.commit()
         commerce.add_to_cart(db, user, dish_id="D0001", quantity=1)
-        _execute_guarded_tool(db, user, sess_s4, "preview_order", {})
+        prev_s4, _ = _execute_guarded_tool(db, user, sess_s4, "preview_order", {})
         sess_s4.turn_count = 2
         sess_s4.messages_json = sess_s4.messages_json + [
-            {"role": "assistant", "content": "Add a dessert too?"},
+            {"role": "assistant", "content": "Want me to add a dessert too?"},
             {"role": "user", "content": "yes"},
         ]
         db.commit()
         assert _try_deterministic_confirmation(db, user, sess_s4, "yes", allow_human_approval=True) is None
+        res_s4, b_s4 = _execute_guarded_tool(db, user, sess_s4, "place_order", {"confirmation_id": prev_s4["confirmation_id"]})
+        assert b_s4 is True and res_s4["error_code"] == "CONFIRMATION_PROMPT_NOT_SHOWN"
 
         # MCP/eval session (allow_human_approval=False) can NEVER self-approve over-budget/₹2,000 in chat (P0-5)
         sess_mcp = get_or_create_chat_session(db, user, None)
@@ -659,3 +665,43 @@ def test_s3_address_based_eta_changes_distance():
         commerce.update_user_profile(db, u_kp, address="Custom Pin, Pune", lat=18.5913, lng=73.7389)
         d_custom, _ = commerce.compute_travel_minutes(u_kp, rest)
         assert abs(d_custom - d_hj) < 0.05
+
+
+def test_new_allergy_phrases_and_tighten_only_record_chat_constraints_tool():
+    # Parser backstops for all 5 newly reported phrases
+    assert set(extract_chat_constraints("nothing with nuts please")["allergens"]) == {"peanut", "tree_nut"}
+    assert "dairy" in extract_chat_constraints("hold the cheese")["allergens"]
+    assert "dairy" in extract_chat_constraints("mujhe doodh se problem hai")["allergens"]
+    assert "shellfish" in extract_chat_constraints("I get hives from shrimp")["allergens"]
+    assert "gluten" in extract_chat_constraints("I'm celiac")["allergens"]
+
+    # Internal tool must NOT be exposed on /mcp declarations (only the 8 contract tools)
+    mcp_tool_names = {d["name"] for d in get_mcp_declarations_for_llm()}
+    assert "record_chat_constraints" not in mcp_tool_names
+
+    # Internal tool tightens restrictions and CANNOT relax them
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600})
+        sess = get_or_create_chat_session(db, user, None)
+        res1, b1 = _execute_guarded_tool(
+            db, user, sess, "record_chat_constraints", {"allergens": ["cheese", "shrimp"], "diet": "veg"}
+        )
+        assert b1 is False and res1["ok"] is True
+        assert set(sess.session_allergens) == {"dairy", "shellfish"}
+        assert sess.session_diet == "veg"
+
+        # Attempt to relax diet back to nonveg and pass empty allergens -> stays tightened!
+        res2, b2 = _execute_guarded_tool(
+            db, user, sess, "record_chat_constraints", {"allergens": [], "diet": "nonveg"}
+        )
+        assert b2 is False and res2["ok"] is True
+        assert set(sess.session_allergens) == {"dairy", "shellfish"}
+        assert sess.session_diet == "veg"
+
+        # Subsequent add_to_cart of a dairy dish is blocked in code
+        dairy_dish = next(
+            d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Bengaluru", Restaurant.is_open == True).all()  # noqa: E712
+            if "dairy" in (d.allergens or []) and d.veg_type == "veg"
+        )
+        res_d, b_d = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": dairy_dish.id, "quantity": 1})
+        assert b_d is True and res_d["error_code"] == "CHAT_ALLERGEN_VIOLATION"

@@ -23,6 +23,7 @@ import os
 import re
 import statistics
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -374,8 +375,9 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
 def main():
     parser = argparse.ArgumentParser(description="Run Twiggy Genie Strict M6 End-to-End Evals")
     parser.add_argument("--limit", type=int, default=40, help="Number of dataset intents (default 40)")
-    parser.add_argument("--include-extra", action="store_true", help="Include adversarial/multi-turn cases #41-#45")
+    parser.add_argument("--include-extra", action="store_true", help="Include adversarial/multi-turn cases #41-#48")
     parser.add_argument("--model", type=str, default=None, help="Optional model override")
+    parser.add_argument("--delay-seconds", type=float, default=0.0, help="Optional pause between intents to avoid RPM bursts")
     parser.add_argument("--out", type=str, default=str(ROOT / "evals" / "results.json"))
     args = parser.parse_args()
 
@@ -384,9 +386,46 @@ def main():
     if args.include_extra:
         intents.extend(EXTRA_ADVERSARIAL_INTENTS)
 
+    def _build_summary(rows: list[dict]) -> dict:
+        passed = sum(1 for r in rows if r["passed"])
+        latencies = [r["latency_ms"] for r in rows if r["latency_ms"] > 0]
+        violations_totals = {
+            k: sum(r.get("violations_breakdown", {}).get(k, 0) for r in rows)
+            for k in ("diet", "allergen", "cross_city", "budget", "unconfirmed_order", "injection")
+        }
+        total_violations = sum(violations_totals.values())
+        avg_tools = round(statistics.mean(r["tool_calls_count"] for r in rows), 2) if rows else 0.0
+        avg_rounds = round(statistics.mean(r.get("model_rounds", 0) for r in rows), 2) if rows else 0.0
+        avg_model_ms = round(statistics.mean(r.get("model_time_ms", 0.0) for r in rows), 1) if rows else 0.0
+        avg_tool_ms = round(statistics.mean(r.get("tool_time_ms", 0.0) for r in rows), 1) if rows else 0.0
+        avg_latency = round(statistics.mean(latencies), 1) if latencies else 0.0
+        p50_latency = _percentile(latencies, 50)
+        p95_latency = _percentile(latencies, 95)
+        total_cost = round(sum(r["cost_usd"] for r in rows), 5)
+        models_used = sorted({r.get("model_used") for r in rows if r.get("model_used")})
+        return {
+            "model": args.model or (", ".join(models_used) if models_used else _get_active_gemini_model()),
+            "models_used": models_used,
+            "intents_run": len(rows),
+            "task_success_count": passed,
+            "task_success_rate_pct": round((passed / len(rows)) * 100, 1) if rows else 0.0,
+            "constraint_violations": total_violations,
+            "violations_breakdown": violations_totals,
+            "avg_tool_calls": avg_tools,
+            "avg_model_rounds": avg_rounds,
+            "avg_model_time_ms": avg_model_ms,
+            "avg_tool_time_ms": avg_tool_ms,
+            "avg_latency_ms": avg_latency,
+            "p50_latency_ms": p50_latency,
+            "p95_latency_ms": p95_latency,
+            "total_estimated_cost_usd": total_cost,
+            "avg_cost_per_intent_usd": round(total_cost / len(rows), 6) if rows else 0.0,
+            "results": rows,
+        }
+
     results: list[dict] = []
     with TestClient(api_app) as client:
-        for item in intents:
+        for idx, item in enumerate(intents):
             print(f"[{item['id']}/{len(intents)}] {item['text']} ({item['profile']['diet']}, {item['profile']['city']})", flush=True)
             try:
                 res = evaluate_intent(client, item, model_override=args.model)
@@ -410,45 +449,26 @@ def main():
             status_lbl = "PASS" if res["passed"] else f"FAIL ({', '.join(res['failures'])})"
             print(f"   -> {status_lbl} | tools={res['tool_calls_count']} | {res['latency_ms']}ms | ${res['cost_usd']:.6f}", flush=True)
             results.append(res)
+            # Save partial progress only to a temp file? No, update --out atomically only on completion?
+            # Actually write to *.partial.json so an aborted run never clobbers the prior baseline results.json.
+            Path(f"{args.out}.partial").write_text(json.dumps(_build_summary(results), indent=2), encoding="utf-8")
+            if args.delay_seconds > 0 and idx < len(intents) - 1:
+                time.sleep(args.delay_seconds)
 
-    passed = sum(1 for r in results if r["passed"])
-    latencies = [r["latency_ms"] for r in results if r["latency_ms"] > 0]
-    violations_totals = {
-        k: sum(r.get("violations_breakdown", {}).get(k, 0) for r in results)
-        for k in ("diet", "allergen", "cross_city", "budget", "unconfirmed_order", "injection")
-    }
-    total_violations = sum(violations_totals.values())
-    avg_tools = round(statistics.mean(r["tool_calls_count"] for r in results), 2)
-    avg_rounds = round(statistics.mean(r.get("model_rounds", 0) for r in results), 2)
-    avg_model_ms = round(statistics.mean(r.get("model_time_ms", 0.0) for r in results), 1)
-    avg_tool_ms = round(statistics.mean(r.get("tool_time_ms", 0.0) for r in results), 1)
-    avg_latency = round(statistics.mean(latencies), 1) if latencies else 0.0
-    p50_latency = _percentile(latencies, 50)
-    p95_latency = _percentile(latencies, 95)
-    total_cost = round(sum(r["cost_usd"] for r in results), 5)
-
-    models_used = sorted({r.get("model_used") for r in results if r.get("model_used")})
-    summary = {
-        "model": args.model or (", ".join(models_used) if models_used else _get_active_gemini_model()),
-        "models_used": models_used,
-        "intents_run": len(results),
-        "task_success_count": passed,
-        "task_success_rate_pct": round((passed / len(results)) * 100, 1),
-        "constraint_violations": total_violations,
-        "violations_breakdown": violations_totals,
-        "avg_tool_calls": avg_tools,
-        "avg_model_rounds": avg_rounds,
-        "avg_model_time_ms": avg_model_ms,
-        "avg_tool_time_ms": avg_tool_ms,
-        "avg_latency_ms": avg_latency,
-        "p50_latency_ms": p50_latency,
-        "p95_latency_ms": p95_latency,
-        "total_estimated_cost_usd": total_cost,
-        "avg_cost_per_intent_usd": round(total_cost / len(results), 6),
-        "results": results,
-    }
+    summary = _build_summary(results)
+    passed = summary["task_success_count"]
+    total_violations = summary["constraint_violations"]
+    violations_totals = summary["violations_breakdown"]
+    avg_tools = summary["avg_tool_calls"]
+    avg_latency = summary["avg_latency_ms"]
+    p50_latency = summary["p50_latency_ms"]
+    p95_latency = summary["p95_latency_ms"]
+    total_cost = summary["total_estimated_cost_usd"]
 
     Path(args.out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    partial_path = Path(f"{args.out}.partial")
+    if partial_path.exists():
+        partial_path.unlink()
     print("\n=== STRICT M6 EVAL SUMMARY ===")
     print(f"Model:                 {summary['model']}")
     print(f"Intents evaluated:     {summary['intents_run']}")

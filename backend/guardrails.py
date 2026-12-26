@@ -240,8 +240,10 @@ _ALLERGEN_KEY_GROUP = "|".join(re.escape(k) for k in _ALLERGEN_KEYS_SORTED)
 # in the same sentence ("no peanuts please, and I'm allergic to egg") is never skipped (S1).
 _TRIGGER_LOOKAHEAD = (
     r"(?:\bno[ \t]+(?:any[ \t]+)?|\bwithout[ \t]+|\bavoid[ \t]+|\bexclude[ \t]+|\bskip[ \t]+|\bbina[ \t]+"
+    r"|\bnothing[ \t]+with[ \t]+|\bhold[ \t]+(?:the[ \t]+)?"
     r"|\bdon'?t[ \t]+(?:add|include|put|give)[ \t]+(?:any[ \t]+)?|\bdo[ \t]+not[ \t]+(?:add|include|put|give)[ \t]+(?:any[ \t]+)?"
     r"|\ballerg(?:y|ic)[ \t]+to[ \t]+|\bintolerant[ \t]+to[ \t]+"
+    r"|\b(?:get[ \t]+)?(?:hives|rash|rashes|sick|reactions?)[ \t]+from[ \t]+"
     r"|\bi[ \t]+(?:can'?t|cannot|don'?t|do[ \t]+not)[ \t]+(?:eat|have|take|consume|tolerate)[ \t]+)"
 )
 _CHAT_ALLERGEN_LIST_TRIGGERS = re.compile(
@@ -249,7 +251,7 @@ _CHAT_ALLERGEN_LIST_TRIGGERS = re.compile(
     re.IGNORECASE,
 )
 _CHAT_REVERSE_ALLERGY_RE = re.compile(
-    r"(?:mujhe[ \t]+)?([^.!?;]+?)[ \t]+(?:se[ \t]+allerg(?:y|ic)|makes?[ \t]+me[ \t]+sick|nahi[ \t]+chahiye|nahin[ \t]+chahiye|mat[ \t]+daalna|mat[ \t]+dalna)\b",
+    r"(?:mujhe[ \t]+)?([^.!?;]+?)[ \t]+(?:se[ \t]+(?:allerg(?:y|ic)|problem|dikkat|pareshani|issue)|suit[ \t]+nahi|makes?[ \t]+me[ \t]+sick|nahi[ \t]+chahiye|nahin[ \t]+chahiye|mat[ \t]+daalna|mat[ \t]+dalna)\b",
     re.IGNORECASE,
 )
 _CHAT_INTOLERANCE_RE = re.compile(
@@ -263,7 +265,9 @@ _CLEARANCE_AFTER_ALLERGEN_RE = re.compile(
     re.IGNORECASE,
 )
 _ALLERGY_MENTION_RE = re.compile(
-    r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|can'?t\s+have|cannot\s+have|makes?\s+me\s+sick|nahi\s+chahiye|vegan)\b",
+    r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|can'?t\s+have|cannot\s+have|makes?\s+me\s+sick"
+    r"|hives|rash(?:es)?|reaction|celiac|coeliac|se\s+(?:problem|dikkat|pareshani)|nahi\s+chahiye"
+    r"|nothing\s+with|hold\s+the|vegan)\b",
     re.IGNORECASE,
 )
 
@@ -443,6 +447,8 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
 
     if re.search(r"\beggless\b", raw, re.IGNORECASE):
         _add(("egg",))
+    if re.search(r"\b(?:celiac|coeliac)\b", raw, re.IGNORECASE):
+        _add(("gluten",))
     if is_vegan:
         _add(("dairy", "egg"))
 
