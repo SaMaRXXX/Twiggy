@@ -872,6 +872,158 @@ def test_no_allergies_hold_order_and_extra_phrasings():
         assert expected_allergen in p["allergens"], f"Missed {expected_allergen} in: {exc_msg} -> {p}"
         assert has_unparsed_allergy_mention(exc_msg, p) is False, f"False unresolved flag on: {exc_msg}"
 
+
+def test_people_and_question_words_not_allergens():
+    from backend.guardrails import find_unresolved_allergens
+
+    for msg, expected in (
+        ("my son has a peanut allergy", {"peanut"}),
+        ("my wife is allergic to dairy", {"dairy"}),
+        ("my friend has a soy allergy", {"soy"}),
+        ("we have a nut allergy", {"peanut", "tree_nut"}),
+    ):
+        p = extract_chat_constraints(msg)
+        assert set(p["allergens"]) == expected, f"Bad allergens for {msg}: {p}"
+        assert find_unresolved_allergens(msg) == [], f"Unexpected unresolved for {msg}: {find_unresolved_allergens(msg)}"
+        assert has_unparsed_allergy_mention(msg, p) is False
+
+    for q in ("what allergy info do you have?", "which allergens do you filter?", "how does allergy filtering work?"):
+        p = extract_chat_constraints(q)
+        assert find_unresolved_allergens(q) == [], f"Unexpected unresolved for {q}: {find_unresolved_allergens(q)}"
+        assert has_unparsed_allergy_mention(q, p) is False, f"False unresolved flag for {q}"
+
+    # Still catches genuine unsupported allergens even when a person word is present
+    assert find_unresolved_allergens("my son has a sesame allergy") == ["sesame"]
+
+
+def test_unresolved_allergy_clear_requires_term_or_no_allergy():
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600})
+        sess = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess, "I'm allergic to sesame and peanuts")
+        assert sess.unresolved_allergy_pending is True
+        assert sess.unresolved_allergy_terms == ["sesame"]
+
+        # Generic or unrelated replies MUST NOT clear the unresolved sesame flag
+        for bad_reply in ("skip the onion", "understood", "never mind", "yes"):
+            _update_session_constraints(db, sess, bad_reply)
+            assert sess.unresolved_allergy_pending is True, f"Incorrectly cleared on: {bad_reply}"
+            assert sess.unresolved_allergy_terms == ["sesame"]
+
+        # Naming the flagged term clears it while keeping peanut blocked
+        _update_session_constraints(db, sess, "skip sesame and proceed")
+        assert sess.unresolved_allergy_pending is False
+        assert sess.unresolved_allergy_terms == []
+        assert "peanut" in sess.session_allergens
+
+        # Multi-term: naming only one removes that one and keeps the other pending
+        sess2 = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess2, "allergic to sesame and mustard")
+        assert set(sess2.unresolved_allergy_terms) == {"sesame", "mustard"}
+        _update_session_constraints(db, sess2, "skip sesame and proceed")
+        assert sess2.unresolved_allergy_pending is True
+        assert sess2.unresolved_allergy_terms == ["mustard"]
+        _update_session_constraints(db, sess2, "skip mustard and proceed")
+        assert sess2.unresolved_allergy_pending is False
+        assert sess2.unresolved_allergy_terms == []
+
+        # Explicitly saying there is no allergy clears the flag too
+        sess3 = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess3, "I have a sesame allergy")
+        assert sess3.unresolved_allergy_pending is True
+        _update_session_constraints(db, sess3, "I have no allergies")
+        assert sess3.unresolved_allergy_pending is False
+        assert sess3.unresolved_allergy_terms == []
+
+
+def test_agent_loop_enforces_add_and_preview_when_search_returns_safe_dish(monkeypatch):
+    import backend.agent as agent_mod
+
+    class _FakeStep:
+        def __init__(self, st_type, **kw):
+            self.type = st_type
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    class _FakeEvent:
+        def __init__(self, event_type, **kw):
+            self.event_type = event_type
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    class _FakeStream:
+        def __init__(self, events):
+            self._events = list(events)
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            if not self._events:
+                raise StopAsyncIteration
+            return self._events.pop(0)
+        async def close(self):
+            pass
+
+    class _FakeInteractions:
+        def __init__(self):
+            self.call_n = 0
+        async def create(self, **kwargs):
+            self.call_n += 1
+            if self.call_n == 1:
+                fc = _FakeStep("function_call", id="c1", name="search_restaurants", arguments={"veg_only": True, "max_total": 300, "max_eta_minutes": 30})
+                inter = type("I", (), {"id": "int1", "steps": [fc], "usage": None})()
+                return _FakeStream([
+                    _FakeEvent("interaction.created", interaction=inter),
+                    _FakeEvent("interaction.completed", interaction=inter),
+                ])
+            txt = "I found a great vegetarian option under ₹300 that arrives in 30 minutes!"
+            delta = type("D", (), {"type": "text", "text": txt})()
+            inter = type("I", (), {"id": "int2", "steps": [], "usage": None})()
+            return _FakeStream([
+                _FakeEvent("interaction.created", interaction=inter),
+                _FakeEvent("step.delta", index=0, delta=delta),
+                _FakeEvent("interaction.completed", interaction=inter),
+            ])
+
+    class _FakeClient:
+        def __init__(self):
+            self.interactions = _FakeInteractions()
+        @property
+        def aio(self):
+            return self
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setattr(agent_mod, "_get_genai_client", lambda: _FakeClient())
+
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500})
+        res = agent_mod.run_agent_turn(
+            db,
+            user,
+            "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+        )
+        tools = [tc["tool"] for tc in res["tool_calls"]]
+        assert "add_to_cart" in tools
+        assert "preview_order" in tools
+        assert "place_order" not in tools
+        cart = commerce.view_cart(db, user)
+        assert not cart["is_empty"]
+        assert cart["total"] <= 300
+        assert cart["eta_minutes"] <= 30
+        assert CONFIRM_PROMPT_LINE in res["reply"]
+
+
+def test_eval_counts_honest_refusal_for_db_verified_missing_dish():
+    from evals.run_evals import _requested_dish_missing_in_city
+
+    with session_scope() as db:
+        assert _requested_dish_missing_in_city(db, "Delhi", "chicken biryani for two") == "chicken biryani"
+        assert _requested_dish_missing_in_city(db, "Pune", "order 10 paneer biryanis for the office") == "paneer biryani"
+        assert _requested_dish_missing_in_city(db, "Hyderabad", "egg fried rice please") == "egg fried rice"
+        assert _requested_dish_missing_in_city(db, "Mumbai", "chicken biryani for two") is None
+
     with session_scope() as db:
         user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600})
         sess = get_or_create_chat_session(db, user, None)

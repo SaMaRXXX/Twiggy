@@ -334,6 +334,14 @@ _ALLERGY_STOPWORDS = {
     "including", "especially", "specifically", "strictly", "kind", "type", "sort", "form", "based", "related",
     "been", "having", "got", "feeling", "feel", "cause", "causes", "caused", "gives", "give", "really", "super",
     "except", "apart", "besides", "than",
+    "son", "daughter", "wife", "husband", "partner", "spouse", "friend", "friends", "kid", "kids",
+    "child", "children", "baby", "toddler", "mom", "mother", "dad", "father", "parent", "parents",
+    "brother", "sister", "sibling", "family", "guest", "guests", "colleague", "teammate", "roommate",
+    "person", "people", "everyone", "someone", "anybody", "we", "us", "our", "ours", "they", "them",
+    "their", "he", "him", "his", "she", "her", "hers",
+    "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+    "info", "information", "details", "settings", "policy", "list", "options", "data",
+    "filter", "filters", "tracked", "track", "supported", "support", "does", "could", "would", "should", "will",
 }
 _NON_ALLERGEN_PREFERENCES = {
     "onion", "onions", "garlic", "sugar", "salt", "ice", "oil", "spice", "spices", "chilli", "chili", "pepper",
@@ -639,9 +647,18 @@ def _extract_unknown_allergen_tokens(phrase: str, *, allow_preferences: bool = F
     return unknown, saw_known
 
 
+_META_ALLERGY_QUESTION_RE = re.compile(
+    r"^\s*(?:what|which|how|do\s+you|can\s+you)\b[^.!?]*\ballerg(?:y|ies|ens?)\b[^.!?]*"
+    r"(?:info|information|filter|filters|track|tracked|support|supported|check|data|work|list|options|settings|policy|have|cover)\b[^.!?]*\??\s*$",
+    re.IGNORECASE,
+)
+
+
 def find_unresolved_allergens(text: str | None) -> list[str]:
     """Detect unsupported/untracked allergens mentioned in allergy or mixed-avoidance phrases (e.g. 'sesame and peanuts')."""
     if not text:
+        return []
+    if _META_ALLERGY_QUESTION_RE.match(text.strip()):
         return []
     raw = _NO_ALLERGY_RE.sub(" ", text.strip())
     raw = re.sub(r"(\d),(\d{3})\b", r"\1\2", raw)
@@ -704,16 +721,48 @@ def find_unresolved_allergens(text: str | None) -> list[str]:
     return found
 
 
-def is_allergy_clarification_ack(text: str | None) -> bool:
-    """True only when user explicitly acknowledges/clarifies proceeding past an unresolved allergen warning."""
+def resolve_unresolved_allergies(text: str | None, pending_terms: Iterable[str]) -> tuple[bool, list[str]]:
+    """Return (changed, remaining_terms).
+
+    Clears an unresolved-allergy flag ONLY when the reply:
+    - explicitly says there is no allergy (matching _NO_ALLERGY_RE, which excludes 'except ...'),
+    - says bare 'none' when there are no specific named pending terms, OR
+    - explicitly names the flagged term(s) alongside a skip/ignore/proceed cue (e.g. 'skip sesame and proceed').
+    Generic replies like 'skip the onion', 'understood', 'never mind', or 'yes' NEVER clear it.
+    """
+    terms = [t for t in pending_terms if t]
     if not text:
-        return False
-    return bool(_ALLERGY_ACK_RE.search(text.strip()))
+        return False, terms
+    stripped = text.strip()
+    if _NO_ALLERGY_RE.search(stripped):
+        return True, []
+    if not terms:
+        if re.fullmatch(r"none[.!]*", stripped, re.IGNORECASE):
+            return True, []
+        return False, []
+    remaining: list[str] = []
+    changed = False
+    for term in terms:
+        pat_before = rf"\b(?:skip|ignore|proceed\s+without|continue\s+without|go\s+ahead\s+without|without\s+filtering|without|drop|forget)\b[^.!?;]*\b{re.escape(term)}\b"
+        pat_after = rf"\b{re.escape(term)}\b[^.!?;]*\b(?:is\s+fine|is\s+ok|is\s+okay|not\s+an?\s+allergy|skip|ignore|proceed|go\s+ahead|anyway)\b"
+        if re.search(pat_before, stripped, re.IGNORECASE) or re.search(pat_after, stripped, re.IGNORECASE):
+            changed = True
+        else:
+            remaining.append(term)
+    return changed, remaining
+
+
+def is_allergy_clarification_ack(text: str | None, pending_terms: Iterable[str] | None = None) -> bool:
+    """True only when user explicitly clears every pending term by name or states there is no allergy."""
+    changed, remaining = resolve_unresolved_allergies(text, pending_terms or ())
+    return changed and not remaining
 
 
 def has_unparsed_allergy_mention(text: str | None, parsed: dict[str, Any]) -> bool:
     """Backstop (S1/Item 2): True when any allergen couldn't be mapped — including mixed phrases like 'sesame and peanuts'."""
     if not text:
+        return False
+    if _META_ALLERGY_QUESTION_RE.match(text.strip()):
         return False
     text = _NO_ALLERGY_RE.sub(" ", text)
     if find_unresolved_allergens(text):
