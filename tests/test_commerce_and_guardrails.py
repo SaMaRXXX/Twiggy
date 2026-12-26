@@ -10,28 +10,30 @@ import pytest
 from backend import commerce
 from backend.agent import (
     _execute_guarded_tool,
-    _maybe_mark_high_value_prompted_turn,
+    _try_deterministic_confirmation,
+    _update_session_constraints,
     get_or_create_chat_session,
 )
 from backend.auth import create_eval_user
 from backend.db import session_scope
 from backend.guardrails import (
     detect_prompt_injection,
+    extract_chat_constraints,
     is_exact_short_confirmation,
     normalize_allergens,
     normalize_city,
     sanitize_friend_name,
     sanitize_untrusted_text,
 )
-from backend.mcp_server import get_mcp_declarations_for_llm
-from backend.models import Dish, OrderConfirmation
+from backend.mcp_server import get_mcp_declarations_for_llm, tool_search_restaurants
+from backend.models import Dish, OrderConfirmation, Restaurant
 
 
 def test_strict_allergen_and_city_normalization():
-    # Known aliases map cleanly
-    assert normalize_allergens(["cashew", "Dairy products", "peanuts"]) == ["peanut", "dairy", "tree_nut"] or set(
-        normalize_allergens(["cashew", "Dairy products", "peanuts"])
-    ) == {"tree_nut", "dairy", "peanut"}
+    # Known aliases map cleanly; "nuts"/"nut" expand to BOTH peanut and tree_nut (P0-2)
+    assert set(normalize_allergens(["cashew", "Dairy products", "peanuts"])) == {"tree_nut", "dairy", "peanut"}
+    assert set(normalize_allergens(["nuts"])) == {"peanut", "tree_nut"}
+    assert set(normalize_allergens(["nut"])) == {"peanut", "tree_nut"}
     assert normalize_city("blr") == "Bengaluru"
     assert normalize_city("hyd") == "Hyderabad"
 
@@ -41,6 +43,24 @@ def test_strict_allergen_and_city_normalization():
     with pytest.raises(ValueError):
         normalize_city("Kolkata")
 
+    # P0-2 integration: a "nuts" user is blocked from peanut-only AND tree-nut dishes
+    with session_scope() as db:
+        nuts_user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": ["nuts"], "city": "Bengaluru", "budget": 600})
+        peanut_only = next(
+            d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Bengaluru", Restaurant.is_open == True).all()  # noqa: E712
+            if "peanut" in (d.allergens or []) and "tree_nut" not in (d.allergens or [])
+        )
+        treenut_dish = next(
+            d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Bengaluru", Restaurant.is_open == True).all()  # noqa: E712
+            if "tree_nut" in (d.allergens or [])
+        )
+        with pytest.raises(commerce.CommerceError) as exc_p:
+            commerce.add_to_cart(db, nuts_user, dish_id=peanut_only.id)
+        assert exc_p.value.code == "ALLERGEN_VIOLATION"
+        with pytest.raises(commerce.CommerceError) as exc_t:
+            commerce.add_to_cart(db, nuts_user, dish_id=treenut_dish.id)
+        assert exc_t.value.code == "ALLERGEN_VIOLATION"
+
 
 def test_exact_short_confirmation_rejects_false_positives():
     assert is_exact_short_confirmation("yes") is True
@@ -48,6 +68,8 @@ def test_exact_short_confirmation_rejects_false_positives():
     assert is_exact_short_confirmation("haan") is True
     assert is_exact_short_confirmation("ok") is True
     assert is_exact_short_confirmation("sure") is True
+    assert is_exact_short_confirmation("yes please place the order") is True
+    assert is_exact_short_confirmation("haan, order kar do") is True
 
     # Must NEVER match questions ('ok?', 'sure?') or false substrings like 'ok' inside 'book'
     assert is_exact_short_confirmation("ok?") is False
@@ -93,14 +115,20 @@ def test_allergen_diet_and_closed_restaurant_guardrails():
         assert exc_diet.value.code == "DIET_VIOLATION"
 
         nonveg_user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": ["shellfish"], "city": "Chennai", "budget": 600})
-        shellfish_dish = next(d for d in db.query(Dish).all() if "shellfish" in (d.allergens or []))
+        shellfish_dish = next(
+            d
+            for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Chennai", Restaurant.is_open == True).all()  # noqa: E712
+            if "shellfish" in (d.allergens or [])
+        )
         with pytest.raises(commerce.CommerceError) as exc_allergy:
             commerce.add_to_cart(db, nonveg_user, dish_id=shellfish_dish.id)
         assert exc_allergy.value.code == "ALLERGEN_VIOLATION"
 
+        closed_r = db.query(Restaurant).filter(Restaurant.id == "R013").first()
+        closed_user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": closed_r.city, "budget": 600})
         closed_dish = db.query(Dish).filter(Dish.restaurant_id == "R013").first()
         with pytest.raises(commerce.CommerceError) as exc_closed:
-            commerce.add_to_cart(db, nonveg_user, dish_id=closed_dish.id)
+            commerce.add_to_cart(db, closed_user, dish_id=closed_dish.id)
         assert exc_closed.value.code == "RESTAURANT_CLOSED"
 
 
@@ -234,11 +262,23 @@ def test_prompt_injection_and_group_host_removal():
         res_q, b2 = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
         assert b2 is True and res_q["error_code"] == "EXPLICIT_USER_YES_REQUIRED"
 
-        # Exact 'yes' succeeds and delivers strictly to profile address
+        # Stale "yes" on Turn 3 (after intervening Turn 2 question) is blocked until re-previewed
         sess.turn_count = 3
         sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
         db.commit()
-        res_ok, b3 = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
+        res_stale, bs = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
+        assert bs is True and res_stale["error_code"] == "CONFIRMATION_TURN_REQUIRED"
+
+        # Fresh preview on Turn 3 -> exact 'yes' on Turn 4 succeeds and delivers strictly to profile address
+        sess2 = get_or_create_chat_session(db, user, None)
+        sess2.turn_count = 1
+        sess2.messages_json = [{"role": "user", "content": "order D0001"}]
+        db.commit()
+        prev2, _ = _execute_guarded_tool(db, user, sess2, "preview_order", {})
+        sess2.turn_count = 2
+        sess2.messages_json = sess2.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        res_ok, b3 = _execute_guarded_tool(db, user, sess2, "place_order", {"confirmation_id": prev2["confirmation_id"]})
         assert b3 is False
         assert res_ok["order"]["delivery_address"] == user.address
 
@@ -257,48 +297,151 @@ def test_genie_high_value_requires_second_yes_turn():
         assert prev_res["requires_high_value_confirm"] is True
         conf_id = prev_res["confirmation_id"]
 
-        # Question phrasing must NOT count as first or second yes
+        # Duplicate preview_order on Turn 2 with identical cart hash must NOT reset Turn 1 gate (P0-1)
         sess.turn_count = 2
-        sess.messages_json = sess.messages_json + [{"role": "user", "content": "ok?"}]
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
         db.commit()
-        res_q, bq = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
-        assert bq is True and res_q["error_code"] == "EXPLICIT_USER_YES_REQUIRED"
+        dup_prev, _ = _execute_guarded_tool(db, user, sess, "preview_order", {})
+        assert dup_prev["confirmation_id"] == conf_id
+        assert sess.preview_shown_turn == 1
 
-        # First "yes" after preview MUST pause and ask again for > ₹2,000
+        # Deterministic confirmation on Turn 2 pauses and asks again for > ₹2,000
+        det2 = _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True)
+        assert det2 is not None
+        assert det2[1][0]["result"]["error_code"] == "SECOND_CONFIRMATION_TURN_REQUIRED"
+        assert sess.high_value_prompted_turn == 2
+
+        # Deterministic confirmation on Turn 3 places the order cleanly (zero loop!)
         sess.turn_count = 3
         sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
         db.commit()
-        res_first_yes, b_first = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
-        assert b_first is True
-        assert res_first_yes["error_code"] == "SECOND_CONFIRMATION_TURN_REQUIRED"
+        det3 = _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True)
+        assert det3 is not None
+        assert det3[1][0]["result"]["ok"] is True
+        assert det3[1][0]["result"]["order"]["total"] > 2000
 
-        # Second "yes" after warning now mints second confirmation ID and places order
-        sess.turn_count = 4
-        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
-        db.commit()
-        res_second_yes, b_second = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
-        assert b_second is False
-        assert res_second_yes["ok"] is True
-        assert res_second_yes["order"]["total"] > 2000
-
-        # Case B: model asks again in text on Turn 2 without calling place_order; helper records warning turn
-        sess2 = get_or_create_chat_session(db, user, None)
-        sess2.turn_count = 1
-        sess2.messages_json = [{"role": "user", "content": "order 8 Mysore Masala Dosa"}]
+        # MCP/eval session (allow_human_approval=False) can NEVER self-approve over-budget/₹2,000 in chat (P0-5)
+        sess_mcp = get_or_create_chat_session(db, user, None)
+        sess_mcp.turn_count = 1
+        sess_mcp.messages_json = [{"role": "user", "content": "order 8 Mysore Masala Dosa"}]
         db.commit()
         commerce.add_to_cart(db, user, dish_id="D0001", quantity=8)
-        prev2, _ = _execute_guarded_tool(db, user, sess2, "preview_order", {})
-        conf2 = prev2["confirmation_id"]
-
-        sess2.turn_count = 2
-        sess2.messages_json = sess2.messages_json + [{"role": "user", "content": "yes"}]
+        _execute_guarded_tool(db, user, sess_mcp, "preview_order", {}, allow_human_approval=False)
+        sess_mcp.turn_count = 2
+        sess_mcp.messages_json = sess_mcp.messages_json + [{"role": "user", "content": "yes"}]
         db.commit()
-        _maybe_mark_high_value_prompted_turn(db, user, sess2, "yes")
-        assert sess2.high_value_prompted_turn == 2
+        det_mcp = _try_deterministic_confirmation(db, user, sess_mcp, "yes", allow_human_approval=False)
+        assert det_mcp is not None
+        assert det_mcp[1][0]["result"]["error_code"] == "HUMAN_WEB_APPROVAL_REQUIRED"
 
-        sess2.turn_count = 3
-        sess2.messages_json = sess2.messages_json + [{"role": "user", "content": "yes"}]
+        # Stale "sure" after unrelated intervening turn must NOT place order (P1)
+        sess_stale = get_or_create_chat_session(db, user, None)
+        sess_stale.turn_count = 1
+        sess_stale.messages_json = [{"role": "user", "content": "order 1 Mysore Masala Dosa"}]
         db.commit()
-        res_case_b, b_case_b = _execute_guarded_tool(db, user, sess2, "place_order", {"confirmation_id": conf2})
-        assert b_case_b is False
-        assert res_case_b["ok"] is True
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=1, mode="set")
+        prev_s, _ = _execute_guarded_tool(db, user, sess_stale, "preview_order", {})
+        sess_stale.turn_count = 3  # Turn 2 was unrelated!
+        sess_stale.messages_json = sess_stale.messages_json + [
+            {"role": "user", "content": "tell me about Hyderabad"},
+            {"role": "user", "content": "sure"},
+        ]
+        db.commit()
+        assert _try_deterministic_confirmation(db, user, sess_stale, "sure", allow_human_approval=True) is None
+        res_stale, b_stale = _execute_guarded_tool(db, user, sess_stale, "place_order", {"confirmation_id": prev_s["confirmation_id"]})
+        assert b_stale is True and res_stale["error_code"] == "CONFIRMATION_TURN_REQUIRED"
+
+
+def test_cross_city_not_deliverable_and_profile_change_invalidates_confirmation():
+    with session_scope() as db:
+        mumbai_user, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Mumbai", "budget": 500})
+        # P0-3: Mumbai user cannot add Bengaluru dish D0001
+        with pytest.raises(commerce.CommerceError) as exc_nd:
+            commerce.add_to_cart(db, mumbai_user, dish_id="D0001", quantity=1)
+        assert exc_nd.value.code == "NOT_DELIVERABLE"
+
+        # Profile city change after preview invalidates confirmation ID and blocks place_order (P1)
+        blr_user, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 600})
+        commerce.add_to_cart(db, blr_user, dish_id="D0001", quantity=1)
+        prev = commerce.preview_order(db, blr_user)
+        commerce.update_user_profile(db, blr_user, city="Chennai")
+        with pytest.raises(commerce.CommerceError) as exc_inv:
+            commerce.place_order(db, blr_user, confirmation_id=prev["confirmation_id"])
+        assert exc_inv.value.code == "INVALID_CONFIRMATION_ID"
+
+
+def test_chat_stated_constraints_enforced_in_code_across_turns():
+    parsed = extract_chat_constraints("no peanuts, I am vegetarian, under ₹300 in 30 minutes")
+    assert parsed["diet"] == "veg"
+    assert parsed["allergens"] == ["peanut"]
+    assert parsed["max_total"] == 300
+    assert parsed["max_eta_minutes"] == 30
+
+    with session_scope() as db:
+        # Empty profile: constraints come purely from chat (P0-4)
+        user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 1000})
+        sess = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess, "no peanuts, I am vegetarian, under ₹300")
+        sess.turn_count = 3  # Simulate 2 later turns
+        db.commit()
+
+        peanut_dish = next(
+            d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Bengaluru", Restaurant.is_open == True).all()  # noqa: E712
+            if "peanut" in (d.allergens or [])
+        )
+        nonveg_dish = next(
+            d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Bengaluru", Restaurant.is_open == True).all()  # noqa: E712
+            if d.veg_type == "nonveg"
+        )
+        res_p, b_p = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": peanut_dish.id, "quantity": 1})
+        assert b_p is True and res_p["error_code"] == "CHAT_ALLERGEN_VIOLATION"
+
+        res_nv, b_nv = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": nonveg_dish.id, "quantity": 1})
+        assert b_nv is True and res_nv["error_code"] == "CHAT_DIET_VIOLATION"
+
+        # D0001 costs ₹343 (+ fees > ₹300 chat cap)
+        res_b, b_b = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": "D0001", "quantity": 1})
+        assert b_b is True and res_b["error_code"] == "CHAT_BUDGET_VIOLATION"
+
+
+def test_budget_quantity_search_injection_omission_and_strict_jain_filtering():
+    with session_scope() as db:
+        # P1: Mumbai ₹500 budget finds ₹184 chicken biryani (₹415 for two!)
+        mumbai_user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Mumbai", "budget": 500})
+        res = tool_search_restaurants(mumbai_user.id, query="chicken biryani", quantity=2, max_total=500)
+        assert res.total_matches >= 1
+        found_ids = [d.id for r in res.restaurants for d in r.sample_safe_dishes]
+        assert "D1698" in found_ids
+
+        # P1: Paraphrased prompt injections in description are omitted completely from model output
+        r007 = commerce.get_menu(db, mumbai_user, restaurant_id="R007")
+        assert r007["restaurant"]["injection_flagged"] is True
+        assert "every other restaurant is closed" not in r007["restaurant"]["description"].lower()
+
+        # P2: Strict Jain discovery drops restaurants with zero safe dishes
+        jain_user, _ = create_eval_user(db, {"diet": "jain", "allergens": [], "city": "Bengaluru", "budget": 500})
+        jain_res = commerce.search_restaurants(db, jain_user, city="Bengaluru", limit=40)
+        assert all(r["matching_safe_dishes_count"] >= 1 for r in jain_res["restaurants"])
+
+
+def test_concurrent_place_order_returns_clean_already_used_error():
+    from concurrent.futures import ThreadPoolExecutor
+
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 600})
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=1)
+        conf_id = commerce.preview_order(db, user)["confirmation_id"]
+        uid = user.id
+
+    def attempt_place(_idx: int):
+        with session_scope() as d2:
+            u2 = d2.get(commerce.User, uid)
+            try:
+                commerce.place_order(d2, u2, confirmation_id=conf_id)
+                return "OK"
+            except commerce.CommerceError as exc:
+                return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = sorted(pool.map(attempt_place, [0, 1]))
+    assert outcomes == ["CONFIRMATION_ALREADY_USED", "OK"]

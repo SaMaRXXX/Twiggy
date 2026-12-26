@@ -119,6 +119,8 @@ def tool_search_restaurants(
     veg_only: bool = False,
     jain_only: bool = False,
     max_price: int | None = None,
+    max_total: int | None = None,
+    quantity: int = 1,
     min_rating: float | None = None,
     max_eta_minutes: int | None = None,
     min_spice_level: int | None = None,
@@ -137,6 +139,8 @@ def tool_search_restaurants(
             veg_only=veg_only,
             jain_only=jain_only,
             max_price=max_price,
+            max_total=max_total,
+            quantity=quantity,
             min_rating=min_rating,
             max_eta_minutes=max_eta_minutes,
             min_spice_level=min_spice_level,
@@ -250,6 +254,8 @@ def search_restaurants(
     veg_only: bool = False,
     jain_only: bool = False,
     max_price: int | None = None,
+    max_total: int | None = None,
+    quantity: int = 1,
     min_rating: float | None = None,
     max_eta_minutes: int | None = None,
     min_spice_level: int | None = None,
@@ -257,7 +263,7 @@ def search_restaurants(
     only_open: bool = True,
     limit: int = 12,
 ) -> SearchRestaurantsOutput:
-    """Search restaurants and safe matching dishes with filters for city, cuisine, veg/Jain, price, spice, rating, and ETA."""
+    """Search restaurants and safe matching dishes with filters for city, cuisine, veg/Jain, price, fee-inclusive max_total (for quantity), spice, rating, and ETA."""
     return tool_search_restaurants(
         _get_authenticated_user_id(),
         city=city,
@@ -266,6 +272,8 @@ def search_restaurants(
         veg_only=veg_only,
         jain_only=jain_only,
         max_price=max_price,
+        max_total=max_total,
+        quantity=quantity,
         min_rating=min_rating,
         max_eta_minutes=max_eta_minutes,
         min_spice_level=min_spice_level,

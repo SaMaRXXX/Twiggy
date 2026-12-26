@@ -87,6 +87,7 @@ class GroupCartSession(Base):
     host_user_id: Mapped[str] = mapped_column(String(64), ForeignKey("users.id"), index=True)
     title: Mapped[str] = mapped_column(String(120), default="Group Food Order")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -143,7 +144,12 @@ class ChatSession(Base):
     last_interaction_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     preview_shown_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pending_confirmation_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    pending_cart_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     pending_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
     high_value_prompted_turn: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    session_diet: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    session_allergens: Mapped[list[str]] = mapped_column(JSON, default=list)
+    session_max_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    session_max_eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     messages_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

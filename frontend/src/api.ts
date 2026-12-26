@@ -183,7 +183,7 @@ export const api = {
     city: string;
     budget: number;
   }) =>
-    apiFetch<{ token: string; profile: UserProfile }>("/api/eval/token", {
+    apiFetch<{ token: string; profile: UserProfile }>("/api/auth/demo", {
       method: "POST",
       body: JSON.stringify(profile),
     }),
@@ -291,19 +291,23 @@ export const api = {
     }),
 
   createGroupCart: (title = "Friends Food Order") =>
-    apiFetch<{ share_code: string; share_path: string; title: string }>("/api/group-cart", {
+    apiFetch<{ share_code: string; share_path: string; title: string; expires_at?: string }>("/api/group-cart", {
       method: "POST",
       body: JSON.stringify({ title }),
     }),
+
+  closeGroupCart: (shareCode: string) =>
+    apiFetch<{ ok: boolean; share_code: string; is_active: boolean }>(
+      `/api/group-cart/${encodeURIComponent(shareCode)}/close`,
+      { method: "POST" }
+    ),
 
   getGroupCart: (shareCode: string) =>
     apiFetch<{
       share_code: string;
       title: string;
-      host_name: string;
       city: string;
-      host_diet: string;
-      host_allergens: string[];
+      expires_at?: string | null;
       cart: CartState;
       restaurants: Restaurant[];
     }>(`/api/group-cart/${encodeURIComponent(shareCode)}`),
@@ -315,11 +319,26 @@ export const api = {
     }),
 };
 
+export interface PreviewPayload {
+  confirmation_id: string;
+  total: number;
+  eta_minutes?: number;
+  subtotal?: number;
+  delivery_fee?: number;
+  taxes?: number;
+  restaurant?: CartState["restaurant"];
+  exceeds_user_budget: boolean;
+  requires_high_value_confirm: boolean;
+  warnings: string[];
+}
+
 export interface ChatStreamHandlers {
   onSession?: (sessionId: string) => void;
+  onStatus?: (text: string) => void;
   onToolCall?: (trace: ToolTraceItem) => void;
   onTextDelta?: (chunk: string) => void;
   onCartUpdate?: (cart: CartState) => void;
+  onPreview?: (preview: PreviewPayload) => void;
   onOrderPlaced?: (order: OrderData) => void;
   onDone?: (payload: { reply: string; tool_calls: ToolTraceItem[]; session_id: string }) => void;
   onError?: (err: string) => void;
@@ -366,12 +385,66 @@ export async function streamChat(
       if (!dataStr) continue;
       const payload = JSON.parse(dataStr);
       if (eventType === "session") handlers.onSession?.(payload.session_id);
+      else if (eventType === "status") handlers.onStatus?.(payload.text ?? "");
       else if (eventType === "tool_call") handlers.onToolCall?.(payload);
       else if (eventType === "delta") handlers.onTextDelta?.(payload.text ?? "");
       else if (eventType === "cart") handlers.onCartUpdate?.(payload);
+      else if (eventType === "preview") handlers.onPreview?.(payload);
       else if (eventType === "order_placed") handlers.onOrderPlaced?.(payload);
       else if (eventType === "done") handlers.onDone?.(payload);
       else if (eventType === "error") handlers.onError?.(payload.error ?? "Unknown error");
     }
+  }
+}
+
+export async function streamOrderStatus(
+  orderId: string,
+  token: string,
+  onStatus: (order: OrderData) => void,
+  signal: AbortSignal
+) {
+  let attempt = 0;
+  while (!signal.aborted && attempt < 6) {
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/stream`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      attempt = 0;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finished = false;
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split("\n\n");
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          let eventType = "message";
+          let dataStr = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) eventType = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr || eventType !== "status") continue;
+          const ord: OrderData = JSON.parse(dataStr);
+          onStatus(ord);
+          if (ord.status === "DELIVERED" || ord.status === "CANCELLED") {
+            finished = true;
+            return;
+          }
+        }
+      }
+      if (finished || signal.aborted) return;
+    } catch {
+      if (signal.aborted) return;
+    }
+    attempt += 1;
+    await new Promise((r) => setTimeout(r, Math.min(8000, 1000 * attempt)));
   }
 }

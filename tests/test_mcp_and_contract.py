@@ -183,8 +183,14 @@ def test_rest_auth_group_orders_privacy_and_spa_served(live_server_url: str):
 
         gc_view = http.get(f"/api/group-cart/{code}")
         assert gc_view.status_code == 200
-        # Host delivery_address must NEVER be leaked via shared group link
-        assert "delivery_address" not in gc_view.json()["cart"]
+        # Host street address, budget, name, diet, and allergens must NEVER leak via public group link (P1)
+        gc_json = gc_view.json()
+        assert "delivery_address" not in gc_json["cart"]
+        assert "user_budget" not in gc_json["cart"]
+        assert "host_name" not in gc_json
+        assert "host_diet" not in gc_json
+        assert "host_allergens" not in gc_json
+        assert gc_json.get("expires_at") is not None
         assert "Private Secret Villa 99" not in gc_view.text
 
         # Prompt injection in friend_name rejected
@@ -203,7 +209,7 @@ def test_rest_auth_group_orders_privacy_and_spa_served(live_server_url: str):
         assert "delivery_address" not in ok_friend.json()["cart"]
         assert ok_friend.json()["cart"]["items"][0]["added_by"] == "Aarav"
 
-        # Host removes friend item
+        # Host removes friend item and closes group link
         rem = http.post(
             "/api/cart/items",
             json={"dish_id": "D0001", "quantity": 0, "mode": "remove"},
@@ -211,6 +217,9 @@ def test_rest_auth_group_orders_privacy_and_spa_served(live_server_url: str):
         )
         assert rem.status_code == 200
         assert rem.json()["is_empty"] is True
+        closed = http.post(f"/api/group-cart/{code}/close", headers=headers)
+        assert closed.status_code == 200
+        assert http.get(f"/api/group-cart/{code}").status_code == 404
 
 
 def test_mcp_and_eval_tokens_cannot_self_approve_via_rest_but_web_user_can(live_server_url: str):
@@ -293,3 +302,15 @@ def test_mcp_and_eval_tokens_cannot_self_approve_via_rest_but_web_user_can(live_
         )
         assert placed.status_code == 200
         assert placed.json()["order"]["total"] > 2000
+
+        # P0-5: Eval & MCP tokens are ALSO blocked from PUT /api/profile (403)
+        assert http.put("/api/profile", json={"default_budget": 99999, "allergens": []}, headers=ev_headers).status_code == 403
+        assert http.put("/api/profile", json={"default_budget": 99999, "allergens": []}, headers=mcp_headers).status_code == 403
+
+        # P0-5: Throwaway Demo web account (/api/auth/demo) gets a web token (can update profile & approve in UI)
+        demo = http.post("/api/auth/demo", json={"diet": "veg", "allergens": ["nuts"], "city": "Bengaluru", "budget": 400})
+        assert demo.status_code == 200
+        assert demo.json()["profile"]["is_eval"] is False
+        assert set(demo.json()["profile"]["allergens"]) == {"peanut", "tree_nut"}
+        demo_headers = {"Authorization": f"Bearer {demo.json()['token']}"}
+        assert http.put("/api/profile", json={"default_budget": 800}, headers=demo_headers).status_code == 200

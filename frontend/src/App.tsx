@@ -3,8 +3,6 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Clock,
   KeyRound,
   LogOut,
@@ -22,7 +20,6 @@ import {
   User as UserIcon,
   Volume2,
   VolumeX,
-  Wrench,
   XCircle,
 } from "lucide-react";
 import {
@@ -32,12 +29,15 @@ import {
   Dish,
   getStoredToken,
   OrderData,
+  PreviewPayload,
   Restaurant,
   setStoredToken,
   streamChat,
+  streamOrderStatus,
   ToolTraceItem,
   UserProfile,
 } from "./api";
+import { ChatMarkdown, ToolTraceChip } from "./components";
 
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Pune", "Chennai"];
 const ALLERGENS = ["peanut", "tree_nut", "dairy", "egg", "soy", "gluten", "shellfish"];
@@ -54,10 +54,8 @@ function getTimeBasedPrompt(): string {
 function GroupOrderGuestView({ shareCode }: { shareCode: string }) {
   const [data, setData] = useState<{
     title: string;
-    host_name: string;
     city: string;
-    host_diet: string;
-    host_allergens: string[];
+    expires_at?: string | null;
     cart: CartState;
     restaurants: Restaurant[];
   } | null>(null);
@@ -110,8 +108,8 @@ function GroupOrderGuestView({ shareCode }: { shareCode: string }) {
           <div>
             <h2 style={{ margin: 0 }}>{data.title}</h2>
             <p style={{ margin: "4px 0 0", color: "var(--muted)", fontSize: 13 }}>
-              Hosted by <strong>{data.host_name}</strong> in {data.city} · Host diet: <strong>{data.host_diet}</strong>
-              {data.host_allergens.length > 0 && ` · No ${data.host_allergens.join(", ")}`}
+              {data.city} · Only dishes safe for this group are shown
+              {data.expires_at ? ` · Link expires ${new Date(data.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
             </p>
           </div>
           <a href="/" className="btn sm">Open Main App</a>
@@ -225,14 +223,11 @@ export default function App() {
   const [cart, setCart] = useState<CartState | null>(null);
   const [orders, setOrders] = useState<OrderData[]>([]);
   const [activeOrder, setActiveOrder] = useState<OrderData | null>(null);
-  const [previewData, setPreviewData] = useState<{
-    confirmation_id: string;
-    total: number;
-    exceeds_user_budget: boolean;
-    requires_high_value_confirm: boolean;
-    warnings: string[];
-  } | null>(null);
+  const [previewData, setPreviewData] = useState<PreviewPayload | null>(null);
   const [actionBanner, setActionBanner] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [statusText, setStatusText] = useState<string>("");
+  const [mobileTab, setMobileTab] = useState<"browse" | "chat" | "cart">("chat");
+  const [groupShareCode, setGroupShareCode] = useState<string | null>(null);
 
   // Chat state
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -351,33 +346,27 @@ export default function App() {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, streaming]);
 
-  // Subscribe to SSE live order updates (G3)
+  // Subscribe to SSE live order updates (G3) via Authorization header (no token in URL) with reconnect
   useEffect(() => {
     if (!activeOrder || !token) return;
     if (activeOrder.status === "DELIVERED" || activeOrder.status === "CANCELLED") return;
 
-    sseOrderRef.current?.close();
-    const es = new EventSource(`/api/orders/${encodeURIComponent(activeOrder.order_id)}/stream?token=${encodeURIComponent(token)}`);
-    sseOrderRef.current = es;
-
-    es.addEventListener("status", (ev) => {
-      const updated: OrderData = JSON.parse((ev as MessageEvent).data);
-      setActiveOrder(updated);
-      setOrders((prev) => prev.map((o) => (o.order_id === updated.order_id ? updated : o)));
-      setMessages((prev) => {
-        const marker = `[Live Order ${updated.order_id}] Status updated: ${updated.status}`;
-        if (prev.some((m) => m.content === marker)) return prev;
-        return [...prev, { role: "assistant", content: marker }];
-      });
-      if (updated.status === "DELIVERED" || updated.status === "CANCELLED") {
-        es.close();
-      }
-    });
-
-    es.onerror = () => {
-      es.close();
-    };
-    return () => es.close();
+    const ac = new AbortController();
+    streamOrderStatus(
+      activeOrder.order_id,
+      token,
+      (updated) => {
+        setActiveOrder(updated);
+        setOrders((prev) => prev.map((o) => (o.order_id === updated.order_id ? updated : o)));
+        setMessages((prev) => {
+          const marker = `[Live Order ${updated.order_id}] Status updated: ${updated.status}`;
+          if (prev.some((m) => m.content === marker)) return prev;
+          return [...prev, { role: "assistant", content: marker }];
+        });
+      },
+      ac.signal
+    );
+    return () => ac.abort();
   }, [activeOrder?.order_id, token]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -464,27 +453,13 @@ export default function App() {
   const handleConfirmPlaceOrder = async () => {
     if (!previewData) return;
     try {
-      let hvToken: string | null | undefined = null;
-      let budgetToken: string | null | undefined = null;
-
+      // Open the dedicated Human Approval Modal instead of window.confirm for over-budget / >₹2,000
       if (previewData.requires_high_value_confirm || previewData.exceeds_user_budget) {
-        const reasons = [];
-        if (previewData.requires_high_value_confirm) reasons.push("exceeds ₹2,000");
-        if (previewData.exceeds_user_budget) reasons.push(`exceeds your ₹${profile?.default_budget ?? 500} budget`);
-        const ok = window.confirm(
-          `Human Approval Required: This order total is ₹${previewData.total} (${reasons.join(" and ")}). Click OK to authorize second confirmation and place order.`
-        );
-        if (!ok) return;
-        const approval = await api.approveConfirmation(
-          previewData.confirmation_id,
-          previewData.requires_high_value_confirm,
-          previewData.exceeds_user_budget
-        );
-        hvToken = approval.high_value_confirmation_id;
-        budgetToken = approval.budget_override_id;
+        setApproveModalId(previewData.confirmation_id);
+        return;
       }
 
-      const res = await api.placeOrder(previewData.confirmation_id, hvToken, budgetToken);
+      const res = await api.placeOrder(previewData.confirmation_id, null, null);
       setPreviewData(null);
       setActionBanner({ type: "ok", text: res.message });
       setActiveOrder(res.order);
@@ -501,6 +476,7 @@ export default function App() {
     if (!text || streaming) return;
     setChatInput("");
     setStreaming(true);
+    setStatusText("Sending request...");
 
     const userMsg: ChatMessage = { role: "user", content: text };
     const assistantMsg: ChatMessage = { role: "assistant", content: "", tool_calls: [] };
@@ -512,6 +488,7 @@ export default function App() {
     try {
       await streamChat(text, sessionId, {
         onSession: (sid) => setSessionId(sid),
+        onStatus: (txt) => setStatusText(txt),
         onToolCall: (trace) => {
           traces.push(trace);
           setMessages((prev) => {
@@ -529,11 +506,14 @@ export default function App() {
           });
         },
         onCartUpdate: (newCart) => setCart(newCart),
+        onPreview: (prevPayload) => setPreviewData(prevPayload),
         onOrderPlaced: (ord) => {
+          setPreviewData(null);
           setActiveOrder(ord);
           setOrders((prev) => [ord, ...prev]);
         },
         onDone: (payload) => {
+          setStatusText("");
           setMessages((prev) => {
             const copy = [...prev];
             copy[copy.length - 1] = {
@@ -551,6 +531,7 @@ export default function App() {
           }
         },
         onError: (err) => {
+          setStatusText("");
           setMessages((prev) => {
             const copy = [...prev];
             copy[copy.length - 1] = { role: "assistant", content: `⚠️ ${err}`, tool_calls: traces };
@@ -559,6 +540,7 @@ export default function App() {
         },
       });
     } catch (err: unknown) {
+      setStatusText("");
       const msg = err instanceof Error ? err.message : "Failed to reach Genie";
       setMessages((prev) => {
         const copy = [...prev];
@@ -567,6 +549,7 @@ export default function App() {
       });
     } finally {
       setStreaming(false);
+      setStatusText("");
     }
   };
 
@@ -608,6 +591,7 @@ export default function App() {
     try {
       const res = await api.createGroupCart(`${profile?.name || "Friends"}'s Twiggy Order`);
       const url = `${window.location.origin}${res.share_path}`;
+      setGroupShareCode(res.share_code);
       setGroupShareLink(url);
       navigator.clipboard?.writeText(url).catch(() => {});
     } catch (err: unknown) {
@@ -712,7 +696,7 @@ export default function App() {
           {authError && <div className="pill danger">{authError}</div>}
 
           <button type="submit" className="btn primary">
-            {authMode === "demo" ? "Start Demo Session (/api/eval/token)" : authMode === "signup" ? "Create Account" : "Log In"}
+            {authMode === "demo" ? "Start Demo Web Session" : authMode === "signup" ? "Create Account" : "Log In"}
           </button>
         </form>
       </div>
@@ -764,18 +748,49 @@ export default function App() {
       </header>
 
       {groupShareLink && (
-        <div style={{ padding: "8px 20px", background: "rgba(56,189,248,0.12)", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13 }}>
+        <div style={{ padding: "8px 20px", background: "rgba(56,189,248,0.12)", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13, gap: 8, flexWrap: "wrap" }}>
           <span>
             <strong>Group Order Link (copied!):</strong>{" "}
             <a href={groupShareLink} target="_blank" rel="noreferrer" style={{ color: "var(--blue)" }}>{groupShareLink}</a>
           </span>
-          <button className="btn sm" onClick={() => setGroupShareLink(null)}>Dismiss</button>
+          <div style={{ display: "flex", gap: 6 }}>
+            {groupShareCode && (
+              <button
+                className="btn sm"
+                onClick={async () => {
+                  try {
+                    await api.closeGroupCart(groupShareCode);
+                    setActionBanner({ type: "ok", text: "Group order link closed." });
+                  } catch {
+                    // ignore
+                  }
+                  setGroupShareLink(null);
+                  setGroupShareCode(null);
+                }}
+              >
+                Close Link
+              </button>
+            )}
+            <button className="btn sm" onClick={() => setGroupShareLink(null)}>Hide</button>
+          </div>
         </div>
       )}
 
+      <nav className="mobile-tabs" aria-label="Workspace panels">
+        <button type="button" className={`btn sm ${mobileTab === "browse" ? "primary" : ""}`} style={{ flex: 1 }} onClick={() => setMobileTab("browse")}>
+          Restaurants
+        </button>
+        <button type="button" className={`btn sm ${mobileTab === "chat" ? "primary" : ""}`} style={{ flex: 1 }} onClick={() => setMobileTab("chat")}>
+          Genie Chat
+        </button>
+        <button type="button" className={`btn sm ${mobileTab === "cart" ? "primary" : ""}`} style={{ flex: 1 }} onClick={() => setMobileTab("cart")}>
+          Cart ({cart?.items?.length ?? 0})
+        </button>
+      </nav>
+
       <main className="main-grid">
         {/* LEFT: RESTAURANTS & MENUS */}
-        <section className="panel">
+        <section className={`panel ${mobileTab !== "browse" ? "mobile-hidden" : ""}`}>
           <div className="panel-header">
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <Store size={16} color="var(--accent)" />
@@ -868,13 +883,14 @@ export default function App() {
         </section>
 
         {/* CENTER: GENIE AI CHAT */}
-        <section className="panel">
+        <section className={`panel ${mobileTab !== "chat" ? "mobile-hidden" : ""}`}>
           <div className="panel-header">
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <Sparkles size={16} color="var(--accent)" /> Genie Assistant (Streaming MCP Agent)
+              <Sparkles size={16} color="var(--accent)" /> Genie Assistant (Streaming Agent)
             </span>
             <button
               className="btn sm"
+              aria-label={speakReplies ? "Disable voice read-aloud" : "Enable voice read-aloud"}
               title="Toggle Voice Read-Aloud"
               onClick={() => setSpeakReplies((v) => !v)}
             >
@@ -900,35 +916,52 @@ export default function App() {
 
             {messages.map((m, i) => (
               <div key={i} className={`msg ${m.role}`}>
-                <div>{m.content || (streaming && i === messages.length - 1 ? "Thinking..." : "")}</div>
+                {m.role === "assistant" ? (
+                  m.content ? (
+                    <ChatMarkdown content={m.content} />
+                  ) : streaming && i === messages.length - 1 ? (
+                    <span>{statusText || "Thinking..."}</span>
+                  ) : null
+                ) : (
+                  <div>{m.content}</div>
+                )}
                 {m.tool_calls && m.tool_calls.length > 0 && (
                   <div className="tool-trace">
                     {m.tool_calls.map((tc, j) => {
                       const k = `${i}-${j}`;
-                      const open = !!expandedTraces[k];
                       return (
-                        <div key={k} className={`tool-chip ${tc.blocked ? "blocked" : ""}`}>
-                          <div
-                            style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }}
-                            onClick={() => setExpandedTraces((p) => ({ ...p, [k]: !p[k] }))}
-                          >
-                            <span>
-                              <Wrench size={11} style={{ marginRight: 5, verticalAlign: "middle" }} />
-                              <strong>{tc.tool}</strong> ({tc.duration_ms}ms)
-                              {tc.blocked && " · GUARDRAIL BLOCKED"}
-                            </span>
-                            {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                          </div>
-                          {open && (
-                            <pre>{JSON.stringify({ args: tc.arguments, result: tc.result }, null, 2)}</pre>
-                          )}
-                        </div>
+                        <ToolTraceChip
+                          key={k}
+                          trace={tc}
+                          open={!!expandedTraces[k]}
+                          onToggle={() => setExpandedTraces((p) => ({ ...p, [k]: !p[k] }))}
+                        />
                       );
                     })}
                   </div>
                 )}
               </div>
             ))}
+            {streaming && statusText && <div className="status-pill">{statusText}</div>}
+            {!streaming && previewData && (
+              <div className="preview-inline-card">
+                <div style={{ fontWeight: 700 }}>
+                  Order Preview Ready · {previewData.restaurant?.name || "Cart"} · ₹{previewData.total}
+                  {previewData.eta_minutes ? ` · ~${previewData.eta_minutes}m` : ""}
+                </div>
+                {previewData.warnings.map((w, idx) => (
+                  <div key={idx} style={{ fontSize: 11.5, color: "var(--amber)" }}>{w}</div>
+                ))}
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button type="button" className="btn primary sm" onClick={handleConfirmPlaceOrder}>
+                    {previewData.requires_high_value_confirm || previewData.exceeds_user_budget
+                      ? "Review & Approve Order"
+                      : `Confirm & Place (₹${previewData.total})`}
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => setPreviewData(null)}>Dismiss</button>
+                </div>
+              </div>
+            )}
             <div ref={chatEndRef} />
           </div>
 
@@ -955,6 +988,7 @@ export default function App() {
                 type="button"
                 className={`btn ${listening ? "primary" : ""}`}
                 onClick={toggleVoiceInput}
+                aria-label={listening ? "Stop voice input" : "Start voice input"}
                 title="Voice Order (Speech Input)"
               >
                 {listening ? <MicOff size={16} /> : <Mic size={16} />}
@@ -966,7 +1000,7 @@ export default function App() {
                 onChange={(e) => setChatInput(e.target.value)}
                 disabled={streaming}
               />
-              <button className="btn primary" type="submit" disabled={streaming || !chatInput.trim()}>
+              <button className="btn primary" type="submit" aria-label="Send message" disabled={streaming || !chatInput.trim()}>
                 <Send size={15} />
               </button>
             </form>
@@ -974,7 +1008,7 @@ export default function App() {
         </section>
 
         {/* RIGHT: LIVE CART & ORDER TRACKER */}
-        <section className="panel">
+        <section className={`panel ${mobileTab !== "cart" ? "mobile-hidden" : ""}`}>
           <div className="panel-header">
             <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <ShoppingBag size={16} color="var(--accent)" /> Live Cart & Orders
@@ -1017,6 +1051,7 @@ export default function App() {
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <button
                         className="btn sm"
+                        aria-label={`Decrease quantity of ${item.name}`}
                         onClick={() =>
                           handleCartAction(item.dish_id, item.quantity - 1, item.quantity <= 1 ? "remove" : "set")
                         }
@@ -1024,7 +1059,11 @@ export default function App() {
                         <Minus size={12} />
                       </button>
                       <span>{item.quantity}</span>
-                      <button className="btn sm" onClick={() => handleCartAction(item.dish_id, 1, "add")}>
+                      <button
+                        className="btn sm"
+                        aria-label={`Increase quantity of ${item.name}`}
+                        onClick={() => handleCartAction(item.dish_id, 1, "add")}
+                      >
                         <Plus size={12} />
                       </button>
                     </div>

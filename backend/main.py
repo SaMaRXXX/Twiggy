@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,15 +24,20 @@ from backend import commerce
 from backend.agent import run_agent_stream
 from backend.auth import (
     create_access_token,
+    create_demo_web_user,
     create_eval_user,
     create_mcp_token,
     create_user_record,
+    decode_token_payload,
     decode_user_id_from_token,
+    extract_bearer_token,
     get_current_user,
     get_human_web_user,
+    is_human_web_token_payload,
     verify_password,
 )
 from backend.commerce import CommerceError
+from backend.config import DEFAULT_JWT_SECRET, GROUP_LINK_TTL_HOURS, GROUP_MAX_TOTAL_ITEMS, IS_PRODUCTION, JWT_SECRET
 from backend.db import get_db, session_scope
 from backend.mcp_server import create_mcp_http_app, mcp_server
 from backend.models import ChatSession, GroupCartSession, User
@@ -47,8 +55,45 @@ FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 mcp_subapp = create_mcp_http_app()
 
 
+class _SlidingWindowRateLimiter:
+    """Lightweight in-memory per-key sliding-window rate limiter."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str, limit: int, window_seconds: int = 60) -> None:
+        now = time.monotonic()
+        bucket = self._hits[key]
+        cutoff = now - window_seconds
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            retry_after = max(1, int(window_seconds - (now - bucket[0])))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded. Please try again shortly.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+
+
+_rate_limiter = _SlidingWindowRateLimiter()
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if IS_PRODUCTION and JWT_SECRET == DEFAULT_JWT_SECRET:
+        raise RuntimeError(
+            "FATAL: JWT_SECRET is set to the public default value in production. "
+            "Set a strong random JWT_SECRET environment variable before starting the server."
+        )
     init_db_and_seed()
     async with mcp_server.session_manager.run():
         yield
@@ -95,9 +140,10 @@ def health(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @api_app.post("/api/auth/signup")
-def signup(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def signup(payload: SignupRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     from backend.auth import serialize_user_profile
 
+    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=30)
     try:
         user, token = create_user_record(
             db,
@@ -117,27 +163,42 @@ def signup(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[str, A
 
 
 @api_app.post("/api/auth/login")
-def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     from backend.auth import serialize_user_profile
 
+    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=30)
     user = db.scalar(select(User).where(User.email == payload.email.lower().strip()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
-    token = create_access_token(user)
+    token = create_access_token(user, token_use="web")
+    return {"ok": True, "token": token, "profile": serialize_user_profile(user)}
+
+
+@api_app.post("/api/auth/demo")
+def create_demo_account(payload: EvalTokenRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Create a throwaway browser web session for the Instant Demo button (isolated from MCP /api/eval/token)."""
+    from backend.auth import serialize_user_profile
+
+    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=30)
+    try:
+        user, token = create_demo_web_user(db, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {"ok": True, "token": token, "profile": serialize_user_profile(user)}
 
 
 @api_app.post("/api/auth/mcp-token")
 def issue_mcp_token(user: User = Depends(get_human_web_user)) -> dict[str, Any]:
-    """Mint a scoped MCP bearer token for external MCP clients (cannot self-approve via REST /approve)."""
+    """Mint a scoped MCP bearer token for external MCP clients (cannot self-approve via REST /approve or chat)."""
     return {"ok": True, "mcp_token": create_mcp_token(user), "token_use": "mcp"}
 
 
 @api_app.post("/api/eval/token")
-def issue_eval_token(payload: EvalTokenRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def issue_eval_token(payload: EvalTokenRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     """Required automated-testing contract: creates a fresh isolated user and returns an MCP bearer token."""
     from backend.auth import serialize_user_profile
 
+    _rate_limiter.check(f"eval:{_client_ip(request)}", limit=60)
     try:
         user, token = create_eval_user(db, payload.model_dump())
     except ValueError as exc:
@@ -159,7 +220,7 @@ def get_profile(user: User = Depends(get_current_user), db: Session = Depends(ge
 @api_app.put("/api/profile")
 def put_profile(
     payload: ProfileUpdateRequest,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_human_web_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from backend.auth import serialize_user_profile
@@ -411,7 +472,11 @@ class ChatBody(BaseModel):
 
 
 @api_app.post("/api/chat")
-async def chat_stream(body: ChatBody, user: User = Depends(get_current_user)):
+async def chat_stream(body: ChatBody, request: Request, user: User = Depends(get_current_user)):
+    _rate_limiter.check(f"chat:{user.id}", limit=30)
+    raw_token = extract_bearer_token(request)
+    payload = decode_token_payload(raw_token)
+    allow_human_approval = is_human_web_token_payload(payload, user)
     user_id = user.id
 
     async def sse_gen():
@@ -420,7 +485,13 @@ async def chat_stream(body: ChatBody, user: User = Depends(get_current_user)):
             if not db_user:
                 yield f"event: error\ndata: {json.dumps({'error': 'User not found'})}\n\n"
                 return
-            async for ev in run_agent_stream(db, db_user, body.message, body.session_id):
+            async for ev in run_agent_stream(
+                db,
+                db_user,
+                body.message,
+                body.session_id,
+                allow_human_approval=allow_human_approval,
+            ):
                 yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'])}\n\n"
 
     return StreamingResponse(sse_gen(), media_type="text/event-stream")
@@ -447,8 +518,23 @@ class CreateGroupCartBody(BaseModel):
 
 class GroupCartItemBody(BaseModel):
     dish_id: str
-    friend_name: str = Field(min_length=1, max_length=60)
-    quantity: int = Field(default=1, ge=1, le=20)
+    friend_name: str = Field(min_length=1, max_length=32)
+    quantity: int = Field(default=1, ge=1, le=5)
+
+
+def _strip_group_cart_private_fields(cart: dict[str, Any]) -> dict[str, Any]:
+    for key in ("delivery_address", "user_budget", "exceeds_user_budget", "requires_high_value_confirm"):
+        cart.pop(key, None)
+    return cart
+
+
+def _is_group_cart_valid(gc: GroupCartSession | None) -> bool:
+    if not gc or not gc.is_active:
+        return False
+    if gc.expires_at is None:
+        return True
+    exp = gc.expires_at if gc.expires_at.tzinfo else gc.expires_at.replace(tzinfo=timezone.utc)
+    return exp > datetime.now(timezone.utc)
 
 
 @api_app.post("/api/group-cart")
@@ -458,32 +544,62 @@ def create_group_cart(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10]
-    gc = GroupCartSession(share_code=code, host_user_id=user.id, title=body.title.strip() or "Group Order")
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=GROUP_LINK_TTL_HOURS)
+    gc = GroupCartSession(
+        share_code=code,
+        host_user_id=user.id,
+        title=body.title.strip() or "Group Order",
+        expires_at=expires_at,
+    )
     db.add(gc)
     db.commit()
-    return {"ok": True, "share_code": code, "share_path": f"/?group={code}", "title": gc.title}
+    return {
+        "ok": True,
+        "share_code": code,
+        "share_path": f"/?group={code}",
+        "title": gc.title,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+@api_app.post("/api/group-cart/{share_code}/close")
+@api_app.delete("/api/group-cart/{share_code}")
+def close_group_cart(
+    share_code: str,
+    user: User = Depends(get_human_web_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    gc = db.get(GroupCartSession, share_code)
+    if not gc or gc.host_user_id != user.id:
+        raise HTTPException(status_code=404, detail="Group order link not found for your account")
+    gc.is_active = False
+    db.commit()
+    return {"ok": True, "share_code": share_code, "is_active": False}
 
 
 @api_app.get("/api/group-cart/{share_code}")
 def get_group_cart(share_code: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     gc = db.get(GroupCartSession, share_code)
-    if not gc or not gc.is_active:
+    if not _is_group_cart_valid(gc):
         raise HTTPException(status_code=404, detail="Group order link not found or expired")
+    assert gc is not None
     host = db.get(User, gc.host_user_id)
     if not host:
         raise HTTPException(status_code=404, detail="Group host not found")
-    cart = commerce.view_cart(db, host)
-    # Strip host street address from public group-order view
-    cart.pop("delivery_address", None)
+    cart = _strip_group_cart_private_fields(commerce.view_cart(db, host))
     restaurants = commerce.search_restaurants(db, host, only_open=True, limit=15)["restaurants"]
+    exp_iso = (
+        (gc.expires_at if gc.expires_at.tzinfo else gc.expires_at.replace(tzinfo=timezone.utc)).isoformat()
+        if gc.expires_at
+        else None
+    )
+    # Privacy: never expose host name, street address, budget, diet, or allergen/health data publicly
     return {
         "ok": True,
         "share_code": gc.share_code,
         "title": gc.title,
-        "host_name": host.name,
         "city": host.city,
-        "host_diet": host.diet,
-        "host_allergens": list(host.allergens or []),
+        "expires_at": exp_iso,
         "cart": cart,
         "restaurants": restaurants,
     }
@@ -493,14 +609,24 @@ def get_group_cart(share_code: str, db: Session = Depends(get_db)) -> dict[str, 
 def add_group_cart_item(
     share_code: str,
     body: GroupCartItemBody,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _rate_limiter.check(f"group:{_client_ip(request)}", limit=30)
     gc = db.get(GroupCartSession, share_code)
-    if not gc or not gc.is_active:
+    if not _is_group_cart_valid(gc):
         raise HTTPException(status_code=404, detail="Group order link not found or expired")
+    assert gc is not None
     host = db.get(User, gc.host_user_id)
     if not host:
         raise HTTPException(status_code=404, detail="Group host not found")
+    cur_cart = commerce.view_cart(db, host)
+    cur_qty = sum(int(i["quantity"]) for i in cur_cart.get("items", []))
+    if cur_qty + body.quantity > GROUP_MAX_TOTAL_ITEMS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Group cart limit reached (maximum {GROUP_MAX_TOTAL_ITEMS} total items).",
+        )
     try:
         cart = commerce.add_to_cart(
             db,
@@ -510,8 +636,7 @@ def add_group_cart_item(
             mode="add",
             added_by=body.friend_name.strip(),
         )
-        cart.pop("delivery_address", None)
-        return {"ok": True, "cart": cart}
+        return {"ok": True, "cart": _strip_group_cart_private_fields(cart)}
     except CommerceError as exc:
         raise _handle_commerce_error(exc) from exc
 

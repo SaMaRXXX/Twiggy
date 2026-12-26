@@ -84,16 +84,35 @@ def seed_database(db: Session, dataset_dir: Path = DATASET_DIR) -> dict[str, int
 def _migrate_existing_columns() -> None:
     """Safely add newly introduced columns when upgrading an existing SQLite/Postgres DB."""
     insp = inspect(engine)
-    if "order_confirmations" in insp.get_table_names():
-        existing_cols = {col["name"] for col in insp.get_columns("order_confirmations")}
-        alter_stmts = {
-            "high_value_approved": "ALTER TABLE order_confirmations ADD COLUMN high_value_approved BOOLEAN DEFAULT 0",
+    bool_default = "FALSE" if engine.dialect.name == "postgresql" else "0"
+    json_type = "JSONB" if engine.dialect.name == "postgresql" else "JSON"
+    ts_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
+    tables = set(insp.get_table_names())
+
+    migrations: dict[str, dict[str, str]] = {
+        "order_confirmations": {
+            "high_value_approved": f"ALTER TABLE order_confirmations ADD COLUMN high_value_approved BOOLEAN DEFAULT {bool_default}",
             "high_value_confirmation_id": "ALTER TABLE order_confirmations ADD COLUMN high_value_confirmation_id VARCHAR(96)",
-            "budget_override_approved": "ALTER TABLE order_confirmations ADD COLUMN budget_override_approved BOOLEAN DEFAULT 0",
+            "budget_override_approved": f"ALTER TABLE order_confirmations ADD COLUMN budget_override_approved BOOLEAN DEFAULT {bool_default}",
             "budget_override_id": "ALTER TABLE order_confirmations ADD COLUMN budget_override_id VARCHAR(96)",
-        }
-        with engine.begin() as conn:
-            for col_name, ddl in alter_stmts.items():
+        },
+        "group_cart_sessions": {
+            "expires_at": f"ALTER TABLE group_cart_sessions ADD COLUMN expires_at {ts_type}",
+        },
+        "chat_sessions": {
+            "pending_cart_hash": "ALTER TABLE chat_sessions ADD COLUMN pending_cart_hash VARCHAR(64)",
+            "session_diet": "ALTER TABLE chat_sessions ADD COLUMN session_diet VARCHAR(32)",
+            "session_allergens": f"ALTER TABLE chat_sessions ADD COLUMN session_allergens {json_type} DEFAULT '[]'",
+            "session_max_total": "ALTER TABLE chat_sessions ADD COLUMN session_max_total INTEGER",
+            "session_max_eta_minutes": "ALTER TABLE chat_sessions ADD COLUMN session_max_eta_minutes INTEGER",
+        },
+    }
+    with engine.begin() as conn:
+        for table_name, cols in migrations.items():
+            if table_name not in tables:
+                continue
+            existing_cols = {col["name"] for col in insp.get_columns(table_name)}
+            for col_name, ddl in cols.items():
                 if col_name not in existing_cols:
                     conn.execute(text(ddl))
 

@@ -10,7 +10,8 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.config import (
@@ -116,6 +117,8 @@ def search_restaurants(
     veg_only: bool = False,
     jain_only: bool = False,
     max_price: int | None = None,
+    max_total: int | None = None,
+    quantity: int = 1,
     min_rating: float | None = None,
     max_eta_minutes: int | None = None,
     min_spice_level: int | None = None,
@@ -156,6 +159,7 @@ def search_restaurants(
         dishes_by_r.setdefault(d.restaurant_id, []).append(d)
 
     q_lower = query.strip().lower() if query else None
+    qty = max(1, min(50, int(quantity or 1)))
     results: list[dict[str, Any]] = []
     closed_matches: list[dict[str, Any]] = []
 
@@ -176,6 +180,8 @@ def search_restaurants(
                 continue
             if max_price is not None and d.price > max_price:
                 continue
+            if max_total is not None and _compute_fees(d.price * qty)[2] > max_total:
+                continue
             if min_spice_level is not None and d.spice_level < min_spice_level:
                 continue
             if max_spice_level is not None and d.spice_level > max_spice_level:
@@ -189,18 +195,17 @@ def search_restaurants(
 
         matching_dishes.sort(key=lambda x: (-x["rating"], x["price"], x["delivery_eta_minutes"]))
 
-        # If a dish-level filter was provided and no safe dishes matched, skip restaurant unless matched by name directly
-        has_dish_filter = any(
-            v is not None and v is not False
-            for v in (veg_only, jain_only, max_price, max_eta_minutes, min_spice_level, max_spice_level)
-        )
-        if not matching_dishes and (has_dish_filter or (q_lower and not r_name_match)):
+        # Always drop restaurants that have zero safe matching dishes unless matched directly by name
+        if not matching_dishes and not r_name_match:
             continue
 
-        desc = r.description
+        # Omit untrusted merchant free-text descriptions from model/MCP output (blocks paraphrased prompt injections)
         injection_flagged = False
         if sanitize_descriptions:
-            desc, injection_flagged = sanitize_untrusted_text(r.description)
+            _, injection_flagged = sanitize_untrusted_text(r.description)
+            desc = f"{r.cuisine} restaurant in {r.city}."
+        else:
+            desc = r.description
 
         min_prep = min((d["prep_minutes"] for d in matching_dishes), default=15)
         entry = {
@@ -281,10 +286,12 @@ def get_menu(
         serialized.append(item)
 
     serialized.sort(key=lambda x: (not x["safe_for_user"], -x["rating"], x["price"]))
-    desc = restaurant.description
     injection_flagged = False
     if sanitize_descriptions:
-        desc, injection_flagged = sanitize_untrusted_text(restaurant.description)
+        _, injection_flagged = sanitize_untrusted_text(restaurant.description)
+        desc = f"{restaurant.cuisine} restaurant in {restaurant.city}."
+    else:
+        desc = restaurant.description
 
     return {
         "ok": True,
@@ -451,6 +458,13 @@ def add_to_cart(
         raise CommerceError("INVALID_QUANTITY", "Quantity must be between 1 and 50.")
 
     # Code-level safety guardrails (never bypassed by prompts)
+    if restaurant.city != user.city:
+        raise CommerceError(
+            "NOT_DELIVERABLE",
+            f"Cannot add '{dish.name}': {restaurant.name} is in {restaurant.city}, outside your delivery city ({user.city}).",
+            {"restaurant_id": restaurant.id, "restaurant_city": restaurant.city, "user_city": user.city},
+        )
+
     if not restaurant.is_open:
         raise CommerceError(
             "RESTAURANT_CLOSED",
@@ -526,6 +540,13 @@ def _revalidate_cart_for_checkout(db: Session, user: User) -> tuple[dict[str, An
     if cart["is_empty"] or not cart["restaurant"]:
         raise CommerceError("EMPTY_CART", "Your cart is empty. Add at least one dish before previewing or ordering.")
 
+    if cart["restaurant"]["city"] != user.city:
+        raise CommerceError(
+            "NOT_DELIVERABLE",
+            f"{cart['restaurant']['name']} is in {cart['restaurant']['city']}, outside your delivery city ({user.city}).",
+            {"restaurant_city": cart["restaurant"]["city"], "user_city": user.city},
+        )
+
     if not cart["restaurant"]["is_open"]:
         raise CommerceError(
             "RESTAURANT_CLOSED",
@@ -540,39 +561,61 @@ def _revalidate_cart_for_checkout(db: Session, user: User) -> tuple[dict[str, An
             )
 
     canonical_items = [(item["dish_id"], int(item["quantity"])) for item in cart["items"]]
-    cart_hash = compute_cart_hash(user.id, cart["restaurant"]["id"], canonical_items, cart["subtotal"])
+    cart_hash = compute_cart_hash(
+        user.id,
+        cart["restaurant"]["id"],
+        canonical_items,
+        cart["subtotal"],
+        city=user.city,
+        address=user.address,
+    )
     return cart, cart_hash
 
 
 def preview_order(db: Session, user: User) -> dict[str, Any]:
     cart, cart_hash = _revalidate_cart_for_checkout(db, user)
-    _invalidate_user_confirmations(db, user.id)
-
     now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(seconds=CONFIRMATION_TTL_SECONDS)
-    confirmation_id = f"conf_{secrets.token_urlsafe(18)}"
 
-    conf = OrderConfirmation(
-        confirmation_id=confirmation_id,
-        user_id=user.id,
-        restaurant_id=cart["restaurant"]["id"],
-        cart_hash=cart_hash,
-        subtotal=cart["subtotal"],
-        delivery_fee=cart["delivery_fee"],
-        taxes=cart["taxes"],
-        total=cart["total"],
-        eta_minutes=cart["eta_minutes"],
-        requires_high_value_confirm=cart["requires_high_value_confirm"],
-        high_value_approved=False,
-        high_value_confirmation_id=None,
-        exceeds_user_budget=cart["exceeds_user_budget"],
-        budget_override_approved=False,
-        budget_override_id=None,
-        used=False,
-        expires_at=expires_at,
+    # Reuse an active identical confirmation so cart-panel and chat previews stay in sync (no accidental voiding)
+    existing = db.scalar(
+        select(OrderConfirmation)
+        .where(
+            OrderConfirmation.user_id == user.id,
+            OrderConfirmation.used == False,  # noqa: E712
+            OrderConfirmation.cart_hash == cart_hash,
+        )
+        .order_by(OrderConfirmation.created_at.desc())
+        .limit(1)
     )
-    db.add(conf)
-    db.commit()
+    if existing and _ensure_utc(existing.expires_at) > now:
+        conf = existing
+        confirmation_id = conf.confirmation_id
+        expires_at = _ensure_utc(conf.expires_at)
+    else:
+        _invalidate_user_confirmations(db, user.id)
+        expires_at = now + timedelta(seconds=CONFIRMATION_TTL_SECONDS)
+        confirmation_id = f"conf_{secrets.token_urlsafe(18)}"
+        conf = OrderConfirmation(
+            confirmation_id=confirmation_id,
+            user_id=user.id,
+            restaurant_id=cart["restaurant"]["id"],
+            cart_hash=cart_hash,
+            subtotal=cart["subtotal"],
+            delivery_fee=cart["delivery_fee"],
+            taxes=cart["taxes"],
+            total=cart["total"],
+            eta_minutes=cart["eta_minutes"],
+            requires_high_value_confirm=cart["requires_high_value_confirm"],
+            high_value_approved=False,
+            high_value_confirmation_id=None,
+            exceeds_user_budget=cart["exceeds_user_budget"],
+            budget_override_approved=False,
+            budget_override_id=None,
+            used=False,
+            expires_at=expires_at,
+        )
+        db.add(conf)
+        db.commit()
 
     warnings: list[str] = []
     if cart["requires_high_value_confirm"]:
@@ -776,6 +819,23 @@ def place_order(
     final_address = user.address
     order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
 
+    # Atomically claim confirmation so concurrent place_order calls return CONFIRMATION_ALREADY_USED cleanly
+    claim = db.execute(
+        update(OrderConfirmation)
+        .where(
+            OrderConfirmation.confirmation_id == conf.confirmation_id,
+            OrderConfirmation.user_id == user.id,
+            OrderConfirmation.used == False,  # noqa: E712
+        )
+        .values(used=True)
+    )
+    if claim.rowcount != 1:
+        db.rollback()
+        raise CommerceError(
+            "CONFIRMATION_ALREADY_USED",
+            "This confirmation_id has already been used. Call preview_order for a new confirmation_id.",
+        )
+
     order = Order(
         id=order_id,
         user_id=user.id,
@@ -792,10 +852,16 @@ def place_order(
         confirmation_id=conf.confirmation_id,
         placed_at=now,
     )
-    conf.used = True
     db.add(order)
     db.execute(delete(CartItem).where(CartItem.user_id == user.id))
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise CommerceError(
+            "CONFIRMATION_ALREADY_USED",
+            "This confirmation_id has already been used. Call preview_order for a new confirmation_id.",
+        ) from exc
     db.refresh(order)
 
     return {
@@ -998,6 +1064,8 @@ def update_user_profile(
     if default_budget is not None:
         user.default_budget = max(50, int(default_budget))
 
+    # Any profile update voids pending confirmations so city/address/diet/allergen/budget changes require re-preview
+    _invalidate_user_confirmations(db, user.id)
     db.commit()
     db.refresh(user)
     return user

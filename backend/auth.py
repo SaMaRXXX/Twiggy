@@ -20,18 +20,30 @@ from backend.guardrails import normalize_allergens, normalize_city, normalize_di
 from backend.models import User
 
 
+PBKDF2_ITERATIONS = 260_000
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
-    return f"{salt}${digest.hex()}"
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${digest.hex()}"
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    try:
-        salt, expected_hex = stored_hash.split("$", 1)
-    except ValueError:
+    parts = stored_hash.split("$")
+    if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
+        try:
+            iters = int(parts[1])
+            salt, expected_hex = parts[2], parts[3]
+        except ValueError:
+            return False
+    elif len(parts) == 2:
+        # Backwards compatibility for legacy 100k hashes
+        iters = 100_000
+        salt, expected_hex = parts[0], parts[1]
+    else:
         return False
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iters)
     return hmac.compare_digest(digest.hex(), expected_hex)
 
 
@@ -177,6 +189,40 @@ def create_user_record(
     db.refresh(user)
     token = create_access_token(user)
     return user, token
+
+
+def is_human_web_token_payload(payload: dict[str, Any], user: User | None) -> bool:
+    return bool(
+        user
+        and not user.is_eval
+        and payload.get("token_use") == "web"
+        and not payload.get("is_eval")
+    )
+
+
+def create_demo_web_user(db: Session, profile: dict[str, Any]) -> tuple[User, str]:
+    """Create a throwaway web account for the browser Demo button (never uses /api/eval/token)."""
+    unique_id = uuid.uuid4().hex[:12]
+    city = profile.get("city") or "Bengaluru"
+    diet = profile.get("diet") or "veg"
+    allergens = profile.get("allergens") or []
+    budget = profile.get("budget")
+    if budget is None:
+        budget = 500
+    address = profile.get("address")
+
+    return create_user_record(
+        db,
+        email=f"demo_{unique_id}@demo.twiggy.local",
+        password=secrets.token_urlsafe(24),
+        name=f"Demo User {unique_id[:6]}",
+        city=city,
+        address=address,
+        diet=diet,
+        allergens=allergens,
+        default_budget=int(budget),
+        is_eval=False,
+    )
 
 
 def create_eval_user(db: Session, profile: dict[str, Any]) -> tuple[User, str]:

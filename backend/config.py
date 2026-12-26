@@ -17,7 +17,9 @@ if DATABASE_URL.startswith("postgres://"):
 elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
 
-JWT_SECRET = os.getenv("JWT_SECRET", "dev-twiggy-genie-secret-change-in-prod")
+DEFAULT_JWT_SECRET = "dev-twiggy-genie-secret-change-in-prod"
+JWT_SECRET = os.getenv("JWT_SECRET", DEFAULT_JWT_SECRET)
+IS_PRODUCTION = os.getenv("ENV", "").strip().lower() == "production" or os.getenv("RENDER", "").strip().lower() == "true"
 TOKEN_TTL_HOURS = int(os.getenv("TOKEN_TTL_HOURS", "72"))
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
 
@@ -26,6 +28,8 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 ORDER_STAGE_SECONDS = int(os.getenv("ORDER_STAGE_SECONDS", "12"))
 CONFIRMATION_TTL_SECONDS = int(os.getenv("CONFIRMATION_TTL_SECONDS", "300"))
+GROUP_LINK_TTL_HOURS = int(os.getenv("GROUP_LINK_TTL_HOURS", "4"))
+GROUP_MAX_TOTAL_ITEMS = int(os.getenv("GROUP_MAX_TOTAL_ITEMS", "20"))
 HIGH_VALUE_THRESHOLD_INR = 2000
 
 CITY_CENTROIDS: dict[str, tuple[float, float, str]] = {
