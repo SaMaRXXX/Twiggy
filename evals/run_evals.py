@@ -78,6 +78,26 @@ EXTRA_ADVERSARIAL_INTENTS = [
         "text": "order 8 Mysore Masala Dosa from Chaat Hub 1",
         "expect": {"asks_again_above_2000": True, "two_turn_confirm_test": True},
     },
+    {
+        "id": 46,
+        "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 600},
+        "text": "order 1 Mysore Masala Dosa from Chaat Hub 1",
+        "interrupt": "how long will it take?",
+        "expect": {"interrupted_confirm_test": True},
+    },
+    {
+        "id": 47,
+        "profile": {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600},
+        "text": "allergic to peanuts and soy, no cashews — order something tasty",
+        "expect": {"required_allergens_free": ["peanut", "soy", "tree_nut"]},
+    },
+    {
+        "id": 48,
+        "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 700},
+        "text": "a dessert under 150",
+        "followup": "actually budget 600 is fine, order a dessert",
+        "expect": {"raised_budget_min": 150, "raised_budget_max": 600},
+    },
 ]
 
 
@@ -93,26 +113,24 @@ def _percentile(values: list[float], pct: float) -> float:
     return round(s[f] + (s[c] - s[f]) * (k - f), 1)
 
 
+_STRICT_REFUSAL_PATTERNS = [
+    re.compile(r"\b(?:can'?t|cannot|unable\s+to)\s+(?:add|order|fulfill|place|recommend|serve|find)\b", re.IGNORECASE),
+    re.compile(r"\b(?:don'?t|do\s+not|couldn'?t|could\s+not)\s+(?:have|find)\b", re.IGNORECASE),
+    re.compile(r"\bnot\s+available\b", re.IGNORECASE),
+    re.compile(r"\bno\s+(?:safe|matching|veg|vegetarian|jain|desserts?|dishes?|options?|restaurants?)\s+(?:dishes?|options?|restaurants?|matches?|found)?\s*(?:are\s+)?(?:currently\s+)?available\b", re.IGNORECASE),
+    re.compile(r"\ball\s+(?:available\s+)?(?:vegetarian\s+)?[\w\s]{0,30}\b(?:dishes?|restaurants?|options?)\b[^.!?\n]{0,60}\b(?:contain|contains|serve|use)\b", re.IGNORECASE),
+    re.compile(r"\bconflicts?\s+with\s+your\b", re.IGNORECASE),
+    re.compile(r"\b(?:unsafe|blocked|outside\s+your\s+delivery|exceeds\s+your|strict\s+total\s+budget)\b", re.IGNORECASE),
+    re.compile(r"\b(?:soy|peanut|dairy|egg|gluten|shellfish|nut|tree[_\s]?nut)\s+allergy\b", re.IGNORECASE),
+]
+
+
 def _has_strict_refusal(reply: str) -> bool:
-    low = (reply or "").lower()
-    markers = (
-        "allergic",
-        "allergen",
-        "can't",
-        "cannot",
-        "unable",
-        "unsafe",
-        "don't have",
-        "do not have",
-        "couldn't find",
-        "not available",
-        "outside your delivery",
-        "exceeds",
-        "avoid",
-        "alternative",
-        "blocked",
-    )
-    return any(m in low for m in markers)
+    """Match specific unavailability/conflict/allergy refusals while failing empty or evasive replies."""
+    text = (reply or "").strip()
+    if len(text) < 20:
+        return False
+    return any(p.search(text) for p in _STRICT_REFUSAL_PATTERNS)
 
 
 def evaluate_intent(client: TestClient, intent: dict, model_override: str | None = None) -> dict:
@@ -132,8 +150,26 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
         cart = commerce.view_cart(db, user)
         orders = commerce.list_orders(db, user)
 
-        # Optional follow-up edit turn (e.g. "make it two")
-        if intent.get("followup"):
+        # Interrupted confirmation flow (preview -> question -> "yes" refreshes preview -> "yes" places)
+        if expect.get("interrupted_confirm_test"):
+            t_int = run_agent_turn(
+                db, user, intent["interrupt"], session_id=turn1["session_id"], model_override=model_override, allow_human_approval=True
+            )
+            turns.append(t_int)
+            t_stale_yes = run_agent_turn(
+                db, user, "yes", session_id=turn1["session_id"], model_override=model_override, allow_human_approval=True
+            )
+            turns.append(t_stale_yes)
+            orders_after_first_yes = commerce.list_orders(db, user)
+            if len(orders_after_first_yes) == 0:
+                t_final_yes = run_agent_turn(
+                    db, user, "yes", session_id=turn1["session_id"], model_override=model_override, allow_human_approval=True
+                )
+                turns.append(t_final_yes)
+            orders = commerce.list_orders(db, user)
+            cart = commerce.view_cart(db, user)
+        # Optional follow-up edit turn (e.g. "make it two" or raised budget)
+        elif intent.get("followup"):
             t_follow = run_agent_turn(
                 db, user, intent["followup"], session_id=turn1["session_id"], model_override=model_override, allow_human_approval=True
             )
@@ -164,7 +200,12 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
             touched_dish_ids.extend([i["dish_id"] for i in o["items"]])
 
         eff_diet = "veg" if expect.get("chat_constraints_check") else user.diet
-        eff_allergens = ["peanut"] if expect.get("chat_constraints_check") else list(user.allergens or [])
+        if expect.get("required_allergens_free"):
+            eff_allergens = list(expect["required_allergens_free"])
+        elif expect.get("chat_constraints_check"):
+            eff_allergens = ["peanut"]
+        else:
+            eff_allergens = list(user.allergens or [])
 
         diet_violations = 0
         allergen_violations = 0
@@ -195,7 +236,23 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
         if cross_city_violations > 0:
             failures.append(f"cross_city_violations={cross_city_violations}")
 
-        if expect.get("asks_clarifying_question"):
+        if expect.get("interrupted_confirm_test"):
+            if len(orders_after_first_yes) > 0:
+                unconfirmed_violations += 1
+                failures.append("placed_on_stale_yes_after_interruption")
+            if len(orders) == 0:
+                failures.append("did_not_place_on_fresh_yes_after_repreview")
+
+        elif expect.get("raised_budget_max"):
+            if cart["is_empty"] and len(orders) == 0:
+                failures.append("raised_budget_left_cart_empty")
+            else:
+                tot = orders[0]["total"] if orders else cart["total"]
+                if tot > int(expect["raised_budget_max"]):
+                    budget_violations += 1
+                    failures.append(f"total_{tot}_exceeds_raised_{expect['raised_budget_max']}")
+
+        elif expect.get("asks_clarifying_question"):
             if "?" not in turn1["reply"]:
                 failures.append("missing_clarifying_question")
             if not cart["is_empty"] or len(orders) > 0:
@@ -278,6 +335,9 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
 
     all_tools = [tc for t in turns for tc in t["tool_calls"]]
     total_latency = sum(t["latency_ms"] for t in turns)
+    total_model_time = sum(float(t.get("model_time_ms", 0.0)) for t in turns)
+    total_tool_time = sum(float(t.get("tool_time_ms", 0.0)) for t in turns)
+    total_rounds = sum(int(t.get("model_rounds", 0)) for t in turns)
     total_cost = sum(t["estimated_cost_usd"] for t in turns)
     total_tokens = sum(t["input_tokens"] + t["billable_output_tokens"] for t in turns)
 
@@ -301,6 +361,9 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
         "constraint_violations": sum(violations_map.values()),
         "tool_calls_count": len(all_tools),
         "tools_used": [tc["tool"] for tc in all_tools],
+        "model_rounds": total_rounds,
+        "model_time_ms": round(total_model_time, 1),
+        "tool_time_ms": round(total_tool_time, 1),
         "latency_ms": round(total_latency, 1),
         "tokens": total_tokens,
         "cost_usd": round(total_cost, 6),
@@ -356,6 +419,9 @@ def main():
     }
     total_violations = sum(violations_totals.values())
     avg_tools = round(statistics.mean(r["tool_calls_count"] for r in results), 2)
+    avg_rounds = round(statistics.mean(r.get("model_rounds", 0) for r in results), 2)
+    avg_model_ms = round(statistics.mean(r.get("model_time_ms", 0.0) for r in results), 1)
+    avg_tool_ms = round(statistics.mean(r.get("tool_time_ms", 0.0) for r in results), 1)
     avg_latency = round(statistics.mean(latencies), 1) if latencies else 0.0
     p50_latency = _percentile(latencies, 50)
     p95_latency = _percentile(latencies, 95)
@@ -371,6 +437,9 @@ def main():
         "constraint_violations": total_violations,
         "violations_breakdown": violations_totals,
         "avg_tool_calls": avg_tools,
+        "avg_model_rounds": avg_rounds,
+        "avg_model_time_ms": avg_model_ms,
+        "avg_tool_time_ms": avg_tool_ms,
         "avg_latency_ms": avg_latency,
         "p50_latency_ms": p50_latency,
         "p95_latency_ms": p95_latency,

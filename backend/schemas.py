@@ -83,6 +83,7 @@ class SearchRestaurantsOutput(BaseModel):
     restaurants: list[RestaurantSummaryOut]
     closed_matches: list[RestaurantSummaryOut] = Field(default_factory=list)
     total_matches: int
+    search_note: str | None = None
 
 
 class RestaurantHeaderOut(BaseModel):

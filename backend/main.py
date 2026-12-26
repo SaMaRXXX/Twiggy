@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import secrets
 import time
@@ -80,10 +81,42 @@ class _SlidingWindowRateLimiter:
 _rate_limiter = _SlidingWindowRateLimiter()
 
 
+def _parse_valid_ip(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    candidate = raw.strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("X-Forwarded-For", "")
-    if fwd:
-        return fwd.split(",")[0].strip()
+    """Resolve client IP without trusting caller-spoofed leftmost X-Forwarded-For values.
+
+    Render terminates traffic through Cloudflare:
+    - In production (RENDER=true / ENV=production), CF-Connecting-IP and True-Client-IP are
+      overwritten by Cloudflare's edge with the origin client IP.
+    - If neither header is present, walk X-Forwarded-For from RIGHT to LEFT to skip
+      untrusted leftmost entries injected by the caller, picking the rightmost public IP.
+    - Locally (not behind a trusted proxy), ignore forwarding headers and use request.client.host.
+    """
+    if IS_PRODUCTION:
+        for hdr in ("CF-Connecting-IP", "True-Client-IP"):
+            parsed = _parse_valid_ip(request.headers.get(hdr))
+            if parsed:
+                return parsed
+        xff = request.headers.get("X-Forwarded-For", "")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for entry in reversed(parts):
+                parsed = _parse_valid_ip(entry)
+                if parsed and ipaddress.ip_address(parsed).is_global:
+                    return parsed
+            for entry in reversed(parts):
+                parsed = _parse_valid_ip(entry)
+                if parsed:
+                    return parsed
     return request.client.host if request.client else "unknown"
 
 
@@ -143,7 +176,7 @@ def health(db: Session = Depends(get_db)) -> dict[str, Any]:
 def signup(payload: SignupRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     from backend.auth import serialize_user_profile
 
-    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=30)
+    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=60)
     try:
         user, token = create_user_record(
             db,
@@ -166,7 +199,7 @@ def signup(payload: SignupRequest, request: Request, db: Session = Depends(get_d
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     from backend.auth import serialize_user_profile
 
-    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=30)
+    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=60)
     user = db.scalar(select(User).where(User.email == payload.email.lower().strip()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
@@ -179,7 +212,7 @@ def create_demo_account(payload: EvalTokenRequest, request: Request, db: Session
     """Create a throwaway browser web session for the Instant Demo button (isolated from MCP /api/eval/token)."""
     from backend.auth import serialize_user_profile
 
-    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=30)
+    _rate_limiter.check(f"auth:{_client_ip(request)}", limit=60)
     try:
         user, token = create_demo_web_user(db, payload.model_dump())
     except ValueError as exc:
@@ -198,7 +231,7 @@ def issue_eval_token(payload: EvalTokenRequest, request: Request, db: Session = 
     """Required automated-testing contract: creates a fresh isolated user and returns an MCP bearer token."""
     from backend.auth import serialize_user_profile
 
-    _rate_limiter.check(f"eval:{_client_ip(request)}", limit=60)
+    _rate_limiter.check(f"eval:{_client_ip(request)}", limit=120)
     try:
         user, token = create_eval_user(db, payload.model_dump())
     except ValueError as exc:
@@ -473,7 +506,7 @@ class ChatBody(BaseModel):
 
 @api_app.post("/api/chat")
 async def chat_stream(body: ChatBody, request: Request, user: User = Depends(get_current_user)):
-    _rate_limiter.check(f"chat:{user.id}", limit=30)
+    _rate_limiter.check(f"chat:{user.id}", limit=60)
     raw_token = extract_bearer_token(request)
     payload = decode_token_payload(raw_token)
     allow_human_approval = is_human_web_token_payload(payload, user)
@@ -612,7 +645,7 @@ def add_group_cart_item(
     request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    _rate_limiter.check(f"group:{_client_ip(request)}", limit=30)
+    _rate_limiter.check(f"group:{_client_ip(request)}", limit=60)
     gc = db.get(GroupCartSession, share_code)
     if not _is_group_cart_valid(gc):
         raise HTTPException(status_code=404, detail="Group order link not found or expired")

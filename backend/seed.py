@@ -104,6 +104,7 @@ def _migrate_existing_columns() -> None:
             "session_diet": "ALTER TABLE chat_sessions ADD COLUMN session_diet VARCHAR(32)",
             "session_allergens": f"ALTER TABLE chat_sessions ADD COLUMN session_allergens {json_type} DEFAULT '[]'",
             "session_max_total": "ALTER TABLE chat_sessions ADD COLUMN session_max_total INTEGER",
+            "session_max_item_price": "ALTER TABLE chat_sessions ADD COLUMN session_max_item_price INTEGER",
             "session_max_eta_minutes": "ALTER TABLE chat_sessions ADD COLUMN session_max_eta_minutes INTEGER",
         },
     }

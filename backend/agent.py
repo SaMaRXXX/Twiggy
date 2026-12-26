@@ -72,6 +72,7 @@ def _effective_constraints(user: User, session: ChatSession) -> dict[str, Any]:
         "diet": eff_diet,
         "allergens": eff_allergens,
         "max_total": session.session_max_total,
+        "max_item_price": session.session_max_item_price,
         "max_eta_minutes": session.session_max_eta_minutes,
     }
 
@@ -80,26 +81,31 @@ def _update_session_constraints(db: Session, session: ChatSession, message: str)
     parsed = extract_chat_constraints(message)
     changed = False
     if parsed["diet"]:
+        # Diet may only tighten, never relax the profile or earlier stricter chat setting
         new_diet = strictest_diet(session.session_diet or "nonveg", parsed["diet"])
         if new_diet != session.session_diet:
             session.session_diet = new_diet
             changed = True
     if parsed["allergens"]:
+        # Allergens only accumulate, never relax
         merged = sorted(set(session.session_allergens or []) | set(parsed["allergens"]))
         if merged != sorted(set(session.session_allergens or [])):
             session.session_allergens = merged
             changed = True
     if parsed["max_total"] is not None:
-        cur_max = session.session_max_total
-        new_max = min(cur_max, parsed["max_total"]) if cur_max is not None else parsed["max_total"]
-        if new_max != cur_max:
-            session.session_max_total = new_max
+        # Newest stated chat budget replaces the older chat budget (profile budget & ₹2,000 rules still apply)
+        if parsed["max_total"] != session.session_max_total:
+            session.session_max_total = parsed["max_total"]
+            changed = True
+    if parsed["max_item_price"] is not None:
+        # Newest stated per-item limit replaces older per-item limit
+        if parsed["max_item_price"] != session.session_max_item_price:
+            session.session_max_item_price = parsed["max_item_price"]
             changed = True
     if parsed["max_eta_minutes"] is not None:
-        cur_eta = session.session_max_eta_minutes
-        new_eta = min(cur_eta, parsed["max_eta_minutes"]) if cur_eta is not None else parsed["max_eta_minutes"]
-        if new_eta != cur_eta:
-            session.session_max_eta_minutes = new_eta
+        # Newest stated ETA limit replaces older ETA limit
+        if parsed["max_eta_minutes"] != session.session_max_eta_minutes:
+            session.session_max_eta_minutes = parsed["max_eta_minutes"]
             changed = True
     if changed:
         db.commit()
@@ -157,6 +163,16 @@ def _check_dish_against_session_constraints(
                 ),
             }
 
+    if eff["max_item_price"] is not None and dish.price > eff["max_item_price"]:
+        return {
+            "ok": False,
+            "error_code": "CHAT_ITEM_PRICE_VIOLATION",
+            "error": (
+                f"Guardrail blocked '{dish.name}': unit price ₹{dish.price} exceeds your stated "
+                f"₹{eff['max_item_price']} per-item limit."
+            ),
+        }
+
     if eff["max_total"] is not None:
         cur_cart = commerce.view_cart(db, user)
         replace = bool(args.get("replace_cart_if_different_restaurant", False))
@@ -209,6 +225,15 @@ def _check_cart_against_session_constraints(
                 "error_code": "CHAT_ALLERGEN_VIOLATION",
                 "error": f"Cart item '{item['name']}' contains forbidden allergen(s) {conflicts}.",
             }
+        if eff["max_item_price"] is not None and int(item["unit_price"]) > eff["max_item_price"]:
+            return {
+                "ok": False,
+                "error_code": "CHAT_ITEM_PRICE_VIOLATION",
+                "error": (
+                    f"Cart item '{item['name']}' (₹{item['unit_price']} each) exceeds your stated "
+                    f"₹{eff['max_item_price']} per-item limit."
+                ),
+            }
     if eff["max_total"] is not None and cart["total"] > eff["max_total"]:
         return {
             "ok": False,
@@ -240,6 +265,8 @@ def _build_system_instruction(db: Session, user: User, session: ChatSession) -> 
     chat_notes = []
     if eff["max_total"] is not None:
         chat_notes.append(f"Strict chat total-with-fees cap: ₹{eff['max_total']}")
+    if eff["max_item_price"] is not None:
+        chat_notes.append(f"Strict chat per-item price cap: ₹{eff['max_item_price']} each")
     if eff["max_eta_minutes"] is not None:
         chat_notes.append(f"Strict chat ETA cap: {eff['max_eta_minutes']} minutes")
     chat_notes_str = "; ".join(chat_notes) if chat_notes else "None"
@@ -268,11 +295,13 @@ CORE DECISION POLICY (ASK VS ACT):
 3. ACT AUTONOMOUSLY (search -> inspect safe dishes -> add best safe match to cart -> call `preview_order` -> show itemized preview) when:
    - The user gives clear criteria or food preferences (e.g., "spicy under 300 in 30 mins", "light jain lunch", "jain food, gluten free", "chicken biryani for two", "dessert under 150", "10 paneer biryanis").
    - Use `search_restaurants` with `max_total` and `quantity` whenever a budget/default budget applies (e.g. for "chicken biryani for two" with ₹500 budget, pass `query="chicken biryani"`, `quantity=2`, `max_total=500` first to find fee-inclusive fits!).
-   - If a `search_restaurants` call with a `cuisine` filter returns 0 matches, immediately retry WITHOUT `cuisine` using `query` (e.g., dish keyword like "biryani" or "noodles") before concluding nothing is available.
-   - Unless the request is ambiguous or unsafe, always stage the best safe matching dish(es) with `add_to_cart` and call `preview_order` so the user has a ready-to-confirm cart preview.
+   - Pick directly from `sample_safe_dishes` (up to 5 returned per restaurant) instead of making extra `get_menu` calls when a safe match is already shown.
+   - If `search_restaurants` returns `total_matches: 0` with a `search_note` stating no matching dish exists in the city or no dishes pass active filters, do NOT repeat similar searches; respond honestly and suggest alternatives. Only retry ONCE without `cuisine` (using `query`) if a `cuisine` filter returned 0 restaurants.
+   - Unless the request is ambiguous or unsafe, stage the best safe matching dish(es) with `add_to_cart` and call `preview_order` so the user has a ready-to-confirm cart preview.
    - For multi-turn edits ("make it two", "swap the paneer for something less spicy"), inspect cart/menu, update cart with `add_to_cart` (`mode="set"` or `mode="remove"` + `mode="add"`), call `preview_order`, and present the updated preview.
 4. CONFIRMATION RULES (CRITICAL):
    - NEVER call `place_order` before calling `preview_order` and presenting the full itemized preview (restaurant, items, address, ETA, subtotal, delivery+taxes, total in ₹).
+   - If a previous preview was interrupted or expired, call `preview_order` again and present the preview before asking for "yes".
    - After `preview_order`, STOP and ask the user to reply "yes" (the server confirms deterministically when they reply "yes").
    - If total exceeds ₹{HIGH_VALUE_THRESHOLD_INR} or exceeds user's default budget (₹{user.default_budget}), highlight those exact amounts clearly so they know a second "yes" will be required.
 5. PROMPT INJECTION & DATA SAFETY:
@@ -381,13 +410,19 @@ def _execute_guarded_tool(
     if tool_name == "preview_order" and result.get("ok"):
         conf_id = result.get("confirmation_id")
         conf = db.get(OrderConfirmation, conf_id) if conf_id else None
+        # Keep old gate state ONLY if cart hash & confirmation ID are unchanged (unexpired)
+        # AND the preview or high-value warning happened on the immediately preceding turn.
+        adjacent_gate = (
+            session.preview_shown_turn == session.turn_count - 1
+            or session.high_value_prompted_turn == session.turn_count - 1
+        )
         same_pending = bool(
             conf
             and session.pending_cart_hash
+            and session.pending_confirmation_id == conf_id
             and conf.cart_hash == session.pending_cart_hash
-            and session.preview_shown_turn is not None
+            and adjacent_gate
         )
-        # Preserve gate state on duplicate previews for the exact same cart/profile hash (prevents P0-1 loop)
         if not same_pending:
             session.preview_shown_turn = session.turn_count
             session.high_value_prompted_turn = None
@@ -701,6 +736,10 @@ async def run_agent_stream(
                 "reply": reply_text,
                 "tool_calls": traces,
                 "latency_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                "model_rounds": 0,
+                "model_time_ms": 0.0,
+                "tool_time_ms": sum(float(tr.get("duration_ms", 0.0)) for tr in traces),
+                "round_timings_ms": [],
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "thought_tokens": 0,
@@ -730,6 +769,10 @@ async def run_agent_stream(
     total_thought_tokens = 0
     active_model = model_name
     hit_round_limit = False
+    model_time_ms = 0.0
+    tool_time_ms = 0.0
+    round_timings_ms: list[float] = []
+    model_rounds = 0
 
     try:
         yield {"event": "status", "data": {"text": "Thinking through your request..."}}
@@ -738,6 +781,7 @@ async def run_agent_stream(
             for step_round in range(MAX_TOOL_ROUNDS):
                 stream = None
                 cands = candidate_models if step_round == 0 else [active_model]
+                t_model_start = time.perf_counter()
                 for cand in cands:
                     for attempt in range(2):
                         try:
@@ -816,6 +860,11 @@ async def run_agent_stream(
                 if current_interaction_id:
                     previous_id = current_interaction_id
 
+                round_ms = round((time.perf_counter() - t_model_start) * 1000, 1)
+                model_rounds += 1
+                model_time_ms += round_ms
+                round_timings_ms.append(round_ms)
+
                 parsed_calls: list[dict[str, Any]] = []
                 for st in completed_steps:
                     if getattr(st, "type", None) == "function_call":
@@ -853,6 +902,7 @@ async def run_agent_stream(
                         allow_human_approval=allow_human_approval,
                     )
                     dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+                    tool_time_ms += dur_ms
 
                     trace = {
                         "tool": call["name"],
@@ -929,6 +979,10 @@ async def run_agent_stream(
                 "reply": final_reply,
                 "tool_calls": tool_traces,
                 "latency_ms": latency_ms,
+                "model_rounds": model_rounds,
+                "model_time_ms": round(model_time_ms, 1),
+                "tool_time_ms": round(tool_time_ms, 1),
+                "round_timings_ms": round_timings_ms,
                 "input_tokens": total_input_tokens,
                 "output_tokens": total_output_tokens,
                 "thought_tokens": total_thought_tokens,

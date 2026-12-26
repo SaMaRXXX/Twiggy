@@ -141,6 +141,20 @@ def search_restaurants(
         restaurants = [r for r in restaurants if c_lower in r.cuisine.lower()]
 
     if not restaurants:
+        all_city_cuisines = sorted(
+            {
+                c
+                for c in db.scalars(select(Restaurant.cuisine).where(Restaurant.city == target_city)).all()
+                if c
+            }
+        )
+        note = (
+            f"0 restaurants in {target_city} matched cuisine='{cuisine}'. "
+            f"Available cuisines in {target_city}: {', '.join(all_city_cuisines)}. "
+            "Retry without cuisine using query, or report honestly."
+            if cuisine
+            else f"0 restaurants found in {target_city}."
+        )
         return {
             "ok": True,
             "city": target_city,
@@ -150,6 +164,7 @@ def search_restaurants(
             "restaurants": [],
             "closed_matches": [],
             "total_matches": 0,
+            "search_note": note,
         }
 
     r_ids = [r.id for r in restaurants]
@@ -223,7 +238,7 @@ def search_restaurants(
             "travel_minutes": travel_min,
             "estimated_eta_minutes": min_prep + travel_min,
             "matching_safe_dishes_count": len(matching_dishes),
-            "sample_safe_dishes": matching_dishes[:3],
+            "sample_safe_dishes": matching_dishes[:5],
         }
 
         if not r.is_open:
@@ -235,6 +250,34 @@ def search_restaurants(
 
     results.sort(key=lambda x: (-int(x["is_open"]), -x["rating"], x["estimated_eta_minutes"]))
     trimmed = results[: max(1, min(limit, 40))]
+    search_note: str | None = None
+    if len(results) == 0:
+        all_city_rests = db.scalars(select(Restaurant).where(Restaurant.city == target_city)).all()
+        avail_cuisines = sorted({x.cuisine for x in all_city_rests})
+        if q_lower:
+            city_r_ids = [x.id for x in all_city_rests]
+            has_raw_dish = any(
+                q_lower in d_name.lower()
+                for d_name in db.scalars(select(Dish.name).where(Dish.restaurant_id.in_(city_r_ids))).all()
+            ) if city_r_ids else False
+            has_raw_rest = any(q_lower in x.name.lower() for x in all_city_rests)
+            if not has_raw_dish and not has_raw_rest:
+                search_note = (
+                    f"No dish or restaurant matching '{query}' exists in {target_city} "
+                    f"(checked all {len(all_city_rests)} restaurants). Available cuisines: {', '.join(avail_cuisines)}. "
+                    "Do not retry the same keyword; explain honestly and suggest alternatives."
+                )
+            else:
+                search_note = (
+                    f"Matches for '{query}' exist in {target_city}, but 0 pass all active safety/diet/allergen/price/ETA filters. "
+                    "Do not repeat the same filter call; explain honestly or offer safe alternatives."
+                )
+        else:
+            search_note = (
+                f"0 safe matching dishes found in {target_city} across {len(restaurants)} checked restaurant(s) "
+                f"(cuisine={cuisine or 'any'}, max_total={max_total}, max_price={max_price}, max_eta={max_eta_minutes}). "
+                f"Available cuisines: {', '.join(avail_cuisines)}. Stop repeating identical searches and respond honestly."
+            )
     return {
         "ok": True,
         "city": target_city,
@@ -244,6 +287,7 @@ def search_restaurants(
         "restaurants": trimmed,
         "closed_matches": closed_matches[:5],
         "total_matches": len(results),
+        "search_note": search_note,
     }
 
 

@@ -220,52 +220,199 @@ def strictest_diet(diet_a: str, diet_b: str | None) -> str:
 # Deterministic chat-constraint parser (P0-4: enforces constraints stated only in chat in code)
 _ALLERGEN_KEYS_SORTED = sorted(ALLERGEN_ALIASES.keys(), key=len, reverse=True)
 _ALLERGEN_KEY_GROUP = "|".join(re.escape(k) for k in _ALLERGEN_KEYS_SORTED)
-_CHAT_ALLERGEN_PATTERNS = [
-    re.compile(rf"\b(?:no|without|avoid|exclude|skip|bina|allerg(?:y|ic)\s+to)\s+(?:any\s+)?({_ALLERGEN_KEY_GROUP})\b", re.IGNORECASE),
-    re.compile(rf"\b({_ALLERGEN_KEY_GROUP})[\s-]+free\b", re.IGNORECASE),
-    re.compile(rf"\b({_ALLERGEN_KEY_GROUP})\s+allerg(?:y|ic)\b", re.IGNORECASE),
+
+# Require horizontal whitespace after "no" so "no, peanuts are fine" does NOT trigger!
+_CHAT_ALLERGEN_LIST_TRIGGERS = re.compile(
+    r"(?:\bno[ \t]+(?:any[ \t]+)?|\bwithout[ \t]+|\bavoid[ \t]+|\bexclude[ \t]+|\bskip[ \t]+|\bbina[ \t]+"
+    r"|\ballerg(?:y|ic)[ \t]+to[ \t]+|\bi[ \t]+(?:can'?t|cannot|don'?t|do[ \t]+not)[ \t]+eat[ \t]+)"
+    r"([^.!?;]+)",
+    re.IGNORECASE,
+)
+_CHAT_HINGLISH_ALLERGY_RE = re.compile(
+    r"(?:mujhe[ \t]+)?([^.!?;]+?)[ \t]+se[ \t]+allerg(?:y|ic)\b",
+    re.IGNORECASE,
+)
+_CHAT_FREE_PATTERN = re.compile(rf"\b({_ALLERGEN_KEY_GROUP})[\s-]+free\b", re.IGNORECASE)
+_CHAT_NOUN_ALLERGY_PATTERN = re.compile(rf"\b({_ALLERGEN_KEY_GROUP})\s+allerg(?:y|ic)\b", re.IGNORECASE)
+_CLEARANCE_AFTER_ALLERGEN_RE = re.compile(
+    rf"\b({_ALLERGEN_KEY_GROUP})\s+(?:is|are)\s+(?:fine|ok|okay|good|allowed|totally\s+fine)\b",
+    re.IGNORECASE,
+)
+
+# Per-item price cap ("under 600 each", "max ₹400 per item")
+_CHAT_MAX_ITEM_PRICE_PATTERNS = [
+    re.compile(
+        r"\b(?:under|below|within|max|maximum|upto|up\s+to|at\s+most|less\s+than)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\s*(?:each|per\s+(?:item|dish|plate|person)|apiece)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:rs\.?|inr|₹)?\s*(\d{2,5})\s*(?:each|per\s+(?:item|dish|plate|person)|apiece)(?:\s*(?:max|or\s+less|is\s+fine|budget))?",
+        re.IGNORECASE,
+    ),
 ]
+
+# Cart total budget cap (newest value replaces older value in session)
 _CHAT_MAX_TOTAL_PATTERNS = [
-    re.compile(r"\b(?:under|below|within|max|maximum|upto|up\s+to|budget(?:\s+of)?|at\s+most|less\s+than)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\b(?!\s*(?:min|mins|minute|minutes|m\b|km|hr|hour|people|pax|plates?))", re.IGNORECASE),
-    re.compile(r"(?:rs\.?|inr|₹)\s*(\d{2,5})\s*(?:ke\s+andar|tak|or\s+less|max)", re.IGNORECASE),
+    re.compile(
+        r"\b(?:make\s+budget|raise\s+budget\s+to|new\s+budget|budget(?:\s+of|\s+is|\s+up\s+to)?)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(\d{2,5})\s*(?:rs\.?|inr|₹)?\s*(?:budget|is\s+fine|is\s+okay|is\s+ok|works)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:under|below|within|max|maximum|upto|up\s+to|at\s+most|less\s+than)\s*(?:rs\.?|inr|₹)?\s*(\d{2,5})\b"
+        r"(?!\s*(?:min|mins|minute|minutes|m\b|km|hr|hour|hours|people|pax|plates?|each|per\s+(?:item|dish|plate|person)|apiece))",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:rs\.?|inr|₹)\s*(\d{2,5})\s*(?:ke\s+andar|tak|or\s+less|max|is\s+fine|budget)", re.IGNORECASE),
     re.compile(r"\b(\d{2,5})\s*(?:rs\.?|inr|₹)?\s*(?:ke\s+andar|se\s+kam)\b", re.IGNORECASE),
 ]
+
 _CHAT_MAX_ETA_PATTERNS = [
+    (re.compile(r"\b(?:in|within|under|below|max)\s+(?:half\s+an\s+hour|half\s+hour)\b", re.IGNORECASE), 30),
+    (re.compile(r"\b(?:aadhe|adhe)\s+ghante\s+(?:mein|me|ke\s+andar)\b", re.IGNORECASE), 30),
+    (re.compile(r"\b(?:in|within|under|below|max)\s+(?:a\s+)?quarter\s+(?:of\s+an\s+)?hour\b", re.IGNORECASE), 15),
+    (re.compile(r"\b(?:in|within|under|below|max)\s+(?:an|one|1)\s+hour\b", re.IGNORECASE), 60),
+]
+_CHAT_MAX_ETA_NUMERIC = [
     re.compile(r"\b(?:in|within|under|below|max)\s+(\d{1,3})\s*(?:min|mins|minute|minutes)\b", re.IGNORECASE),
     re.compile(r"\b(\d{1,3})\s*(?:min|mins|minute|minutes)\s*(?:ke\s+andar|or\s+less|max)\b", re.IGNORECASE),
 ]
 
+_CHAT_DIET_JAIN_RE = re.compile(
+    r"\b(?:i\s*(?:am|'m)\s+(?:a\s+)?jain|strictly\s+jain|jain\s+only|pure\s+jain"
+    r"|jain\s+(?:please|pls|plz|diet|food|lunch|dinner|breakfast|meal|options?)|something\s+jain)\b",
+    re.IGNORECASE,
+)
+_CHAT_DIET_VEG_RE = re.compile(
+    r"\b(?:i\s*(?:am|'m)\s+(?:a\s+)?(?:veg|vegetarian)"
+    r"|i\s*(?:do\s*not|don'?t|dont)\s+eat\s+(?:meat|non[\s-]?veg|chicken|mutton|fish|seafood)"
+    r"|no\s+(?:meat|non[\s-]?veg)"
+    r"|strictly\s+(?:veg|vegetarian)|only\s+veg|veg\s+only|vegetarian\s+only"
+    r"|(?:veg|vegetarian)\s+(?:please|pls|plz|diet)"
+    r"|something\s+(?:veg|vegetarian)"
+    r"|vegetarian\s+(?:food|meal|lunch|dinner|breakfast|option|options|dish|dishes))\b",
+    re.IGNORECASE,
+)
+_CHAT_DIET_EGG_RE = re.compile(
+    r"\b(?:i\s*(?:am|'m)\s+(?:an\s+)?eggetarian|eggetarian\s+only|eggetarian\s+(?:please|pls|plz))\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_allergens_from_list_phrase(phrase: str) -> list[str]:
+    """Parse comma/'and'/'or'/'aur' separated allergen list, stopping at non-allergen words."""
+    # Trim polite lead-in words on first token and split connectors
+    cleaned = re.sub(r"\b(?:any|all|the|traces\s+of)\b", " ", phrase.strip().lower())
+    parts = re.split(r"\s*(?:,|/|&|\band\b|\bor\b|\baur\b|\bya\b|\bplus\b)\s*", cleaned)
+    found: list[str] = []
+    for part in parts:
+        tok = re.sub(r"\s+", " ", part.strip())
+        if not tok:
+            continue
+        # Strip trailing filler like "please"/"pls" attached directly to last allergen
+        tok_clean = re.sub(r"\s+(?:please|pls|plz|for\s+me|today|thanks|thank\s+you)$", "", tok).strip()
+        # Strip leading filler on Hinglish phrases like "mujhe peanut"
+        tok_clean = re.sub(r"^(?:mujhe|muje|i\s+have|also|even|literally)\s+", "", tok_clean).strip()
+        if tok_clean in ALLERGEN_ALIASES:
+            for norm in ALLERGEN_ALIASES[tok_clean]:
+                if norm not in found:
+                    found.append(norm)
+        else:
+            # Stop once we hit a non-allergen clause (e.g. "order biryani") unless we haven't matched anything yet
+            if found:
+                break
+            # Check if phrase starts with a known allergen followed by filler like "at all"
+            words = tok_clean.split()
+            matched_prefix = False
+            for n in (2, 1):
+                if len(words) >= n:
+                    cand = " ".join(words[:n])
+                    if cand in ALLERGEN_ALIASES:
+                        for norm in ALLERGEN_ALIASES[cand]:
+                            if norm not in found:
+                                found.append(norm)
+                        matched_prefix = True
+                        break
+            if not matched_prefix:
+                break
+    return found
+
 
 def extract_chat_constraints(text: str | None) -> dict[str, Any]:
-    """Deterministically parse diet, allergen, total-price, and ETA constraints stated in chat."""
+    """Deterministically parse diet, allergen lists, total budget, per-item price, and ETA constraints from chat."""
     if not text:
-        return {"diet": None, "allergens": [], "max_total": None, "max_eta_minutes": None}
+        return {
+            "diet": None,
+            "allergens": [],
+            "max_total": None,
+            "max_item_price": None,
+            "max_eta_minutes": None,
+        }
 
     raw = text.strip()
     diet: str | None = None
-    if re.search(r"\b(?:i\s*(?:am|'m)\s+jain|strictly\s+jain|jain\s+only|jain\s+food|jain\s+lunch|jain\s+dinner|jain\s+meal)\b", raw, re.IGNORECASE):
+    if _CHAT_DIET_JAIN_RE.search(raw):
         diet = "jain"
-    elif re.search(r"\b(?:i\s*(?:am|'m)\s+(?:veg|vegetarian)|strictly\s+(?:veg|vegetarian)|only\s+veg|veg\s+only|vegetarian\s+(?:meal|lunch|dinner|breakfast|food|dish))\b", raw, re.IGNORECASE):
+    elif _CHAT_DIET_VEG_RE.search(raw):
         diet = "veg"
-    elif re.search(r"\b(?:i\s*(?:am|'m)\s+eggetarian|eggetarian\s+only)\b", raw, re.IGNORECASE):
+    elif _CHAT_DIET_EGG_RE.search(raw):
         diet = "eggetarian"
+
+    # Collect allergens explicitly declared safe/cleared in this message (e.g. "peanuts are fine")
+    # so we don't mistakenly treat them as restrictions (never relaxes stored profile allergens).
+    cleared_allergens: set[str] = set()
+    for m in _CLEARANCE_AFTER_ALLERGEN_RE.finditer(raw):
+        for norm in ALLERGEN_ALIASES.get(m.group(1).strip().lower(), ()):
+            cleared_allergens.add(norm)
 
     found_allergens: list[str] = []
     seen: set[str] = set()
-    for pat in _CHAT_ALLERGEN_PATTERNS:
-        for match in pat.finditer(raw):
-            token = match.group(1).strip().lower()
-            for norm in ALLERGEN_ALIASES.get(token, ()):
-                if norm not in seen:
-                    seen.add(norm)
-                    found_allergens.append(norm)
-    if re.search(r"\beggless\b", raw, re.IGNORECASE) and "egg" not in seen:
-        seen.add("egg")
-        found_allergens.append("egg")
+
+    def _add(norms: Iterable[str]) -> None:
+        for norm in norms:
+            if norm in cleared_allergens:
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                found_allergens.append(norm)
+
+    for match in _CHAT_ALLERGEN_LIST_TRIGGERS.finditer(raw):
+        _add(_extract_allergens_from_list_phrase(match.group(1)))
+
+    for match in _CHAT_HINGLISH_ALLERGY_RE.finditer(raw):
+        # Take only the tail right before "se allergy"
+        tail = match.group(1).strip()
+        tail_parts = re.split(r"[.!?;]\s*", tail)
+        last_clause = tail_parts[-1]
+        _add(_extract_allergens_from_list_phrase(last_clause))
+
+    for match in _CHAT_FREE_PATTERN.finditer(raw):
+        _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
+
+    for match in _CHAT_NOUN_ALLERGY_PATTERN.finditer(raw):
+        _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
+
+    if re.search(r"\beggless\b", raw, re.IGNORECASE):
+        _add(("egg",))
+
+    # Extract per-item cap first ("under 600 each") and blank it before matching cart total budget
+    max_item_price: int | None = None
+    total_scan_text = raw
+    for pat in _CHAT_MAX_ITEM_PRICE_PATTERNS:
+        m = pat.search(raw)
+        if m:
+            val = int(m.group(1))
+            if 20 <= val <= 50000:
+                max_item_price = val
+                total_scan_text = raw[: m.start()] + " " + raw[m.end() :]
+                break
 
     max_total: int | None = None
     for pat in _CHAT_MAX_TOTAL_PATTERNS:
-        m = pat.search(raw)
+        m = pat.search(total_scan_text)
         if m:
             val = int(m.group(1))
             if 50 <= val <= 50000:
@@ -273,18 +420,24 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
                 break
 
     max_eta: int | None = None
-    for pat in _CHAT_MAX_ETA_PATTERNS:
-        m = pat.search(raw)
-        if m:
-            val = int(m.group(1))
-            if 5 <= val <= 180:
-                max_eta = val
-                break
+    for pat, mins in _CHAT_MAX_ETA_PATTERNS:
+        if pat.search(raw):
+            max_eta = mins
+            break
+    if max_eta is None:
+        for pat in _CHAT_MAX_ETA_NUMERIC:
+            m = pat.search(raw)
+            if m:
+                val = int(m.group(1))
+                if 5 <= val <= 180:
+                    max_eta = val
+                    break
 
     return {
         "diet": diet,
         "allergens": found_allergens,
         "max_total": max_total,
+        "max_item_price": max_item_price,
         "max_eta_minutes": max_eta,
     }
 

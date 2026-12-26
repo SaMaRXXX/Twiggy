@@ -445,3 +445,142 @@ def test_concurrent_place_order_returns_clean_already_used_error():
     with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = sorted(pool.map(attempt_place, [0, 1]))
     assert outcomes == ["CONFIRMATION_ALREADY_USED", "OK"]
+
+
+def test_interrupted_and_expired_preview_gate_reset():
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 600})
+        sess = get_or_create_chat_session(db, user, None)
+        sess.turn_count = 1
+        sess.messages_json = [{"role": "user", "content": "order 1 Mysore Masala Dosa"}]
+        db.commit()
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=1)
+        prev1, _ = _execute_guarded_tool(db, user, sess, "preview_order", {})
+        assert sess.preview_shown_turn == 1
+
+        # Turn 2: interruption ("how long will it take?")
+        sess.turn_count = 2
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "how long will it take?"}]
+        db.commit()
+
+        # Turn 3: stale "yes" — deterministic confirmation refuses; model re-previews on Turn 3
+        sess.turn_count = 3
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        assert _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True) is None
+        prev3, _ = _execute_guarded_tool(db, user, sess, "preview_order", {})
+        assert prev3["confirmation_id"] == prev1["confirmation_id"]
+        # Must REFRESH preview_shown_turn to 3 because turn 1 != 3 - 1!
+        assert sess.preview_shown_turn == 3
+        assert sess.high_value_prompted_turn is None
+        # Attempting place_order in the same Turn 3 is blocked so user sees preview again
+        res_same, b_same = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": prev3["confirmation_id"]})
+        assert b_same is True and res_same["error_code"] == "CONFIRMATION_TURN_REQUIRED"
+
+        # Turn 4: fresh "yes" succeeds cleanly!
+        sess.turn_count = 4
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        det4 = _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True)
+        assert det4 is not None and det4[1][0]["result"]["ok"] is True
+
+        # Expired preview MUST be shown again before any order is placed
+        sess_exp = get_or_create_chat_session(db, user, None)
+        sess_exp.turn_count = 1
+        sess_exp.messages_json = [{"role": "user", "content": "order 1 Mysore Masala Dosa"}]
+        db.commit()
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=1)
+        prev_exp, _ = _execute_guarded_tool(db, user, sess_exp, "preview_order", {})
+        conf_row = db.get(OrderConfirmation, prev_exp["confirmation_id"])
+        conf_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        db.commit()
+
+        sess_exp.turn_count = 2
+        sess_exp.messages_json = sess_exp.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        # Deterministic confirmation ignores expired preview
+        assert _try_deterministic_confirmation(db, user, sess_exp, "yes", allow_human_approval=True) is None
+        # New preview mints fresh confirmation_id and refreshes preview_shown_turn = 2
+        prev_fresh, _ = _execute_guarded_tool(db, user, sess_exp, "preview_order", {})
+        assert prev_fresh["confirmation_id"] != prev_exp["confirmation_id"]
+        assert sess_exp.preview_shown_turn == 2
+
+        # Turn 3: next "yes" places order!
+        sess_exp.turn_count = 3
+        sess_exp.messages_json = sess_exp.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        det_fresh = _try_deterministic_confirmation(db, user, sess_exp, "yes", allow_human_approval=True)
+        assert det_fresh is not None and det_fresh[1][0]["result"]["ok"] is True
+
+
+def test_advanced_chat_constraints_lists_negation_item_price_and_half_hour():
+    # Lists of allergens (and / or / commas / Hinglish / "can't eat")
+    assert set(extract_chat_constraints("allergic to peanuts and soy")["allergens"]) == {"peanut", "soy"}
+    assert set(extract_chat_constraints("no peanuts or cashews")["allergens"]) == {"peanut", "tree_nut"}
+    assert set(extract_chat_constraints("no peanuts, dairy, and shellfish")["allergens"]) == {"peanut", "dairy", "shellfish"}
+    assert set(extract_chat_constraints("I can't eat peanuts")["allergens"]) == {"peanut"}
+    assert set(extract_chat_constraints("mujhe peanut se allergy hai")["allergens"]) == {"peanut"}
+    assert set(extract_chat_constraints("mujhe peanut aur soy se allergy hai")["allergens"]) == {"peanut", "soy"}
+
+    # Negation safety: "no, peanuts are fine" adds ZERO allergens
+    assert extract_chat_constraints("no, peanuts are fine")["allergens"] == []
+
+    # Diet statements vs dish names containing "veg"
+    assert extract_chat_constraints("I don't eat meat")["diet"] == "veg"
+    assert extract_chat_constraints("veg please")["diet"] == "veg"
+    assert extract_chat_constraints("something vegetarian")["diet"] == "veg"
+    assert extract_chat_constraints("veg biryani")["diet"] is None
+    assert extract_chat_constraints("veg puff")["diet"] is None
+    assert extract_chat_constraints("veg fried rice please")["diet"] is None
+
+    # Half an hour -> 30 minutes
+    assert extract_chat_constraints("within half an hour")["max_eta_minutes"] == 30
+    assert extract_chat_constraints("aadhe ghante mein")["max_eta_minutes"] == 30
+
+    # Per-item price cap vs cart total cap
+    per_item = extract_chat_constraints("under 600 each")
+    assert per_item["max_item_price"] == 600
+    assert per_item["max_total"] is None
+
+    with session_scope() as db:
+        # Newest budget replaces older budget (150 -> 600); profile & ₹2,000 rules still apply
+        user, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 800})
+        sess = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess, "dessert under 150")
+        assert sess.session_max_total == 150
+        _update_session_constraints(db, sess, "budget 600 is fine")
+        assert sess.session_max_total == 600
+        # D0001 (₹343 + delivery/tax = ₹389) now fits!
+        res_ok, b_ok = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": "D0001", "quantity": 1})
+        assert b_ok is False and res_ok["ok"] is True
+
+        # Per-item limit: "under 350 each" allows 2x D0001 (unit ₹343 <= ₹350, total > ₹350!), blocks dish > ₹350
+        sess2 = get_or_create_chat_session(db, user, None)
+        commerce.clear_cart(db, user)
+        _update_session_constraints(db, sess2, "under 350 each")
+        assert sess2.session_max_item_price == 350
+        assert sess2.session_max_total is None
+        res_two, b_two = _execute_guarded_tool(db, user, sess2, "add_to_cart", {"dish_id": "D0001", "quantity": 2})
+        assert b_two is False and res_two["total"] > 350
+        expensive_dish = next(
+            d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Bengaluru", Restaurant.is_open == True).all()  # noqa: E712
+            if d.veg_type == "veg" and d.price > 350
+        )
+        res_exp, b_exp = _execute_guarded_tool(db, user, sess2, "add_to_cart", {"dish_id": expensive_dish.id, "quantity": 1, "replace_cart_if_different_restaurant": True})
+        assert b_exp is True and res_exp["error_code"] == "CHAT_ITEM_PRICE_VIOLATION"
+
+
+def test_strict_refusal_detector_accepts_real_refusals_and_rejects_evasive():
+    from evals.run_evals import _has_strict_refusal
+
+    assert _has_strict_refusal("I looked through the available Chinese restaurants in Pune, but unfortunately, all of their vegetarian Chinese dishes contain soy.") is True
+    assert _has_strict_refusal("I checked available restaurants in Mumbai, but unfortunately, there are currently no desserts available under your strict total budget cap of ₹150.") is True
+    assert _has_strict_refusal("I'm sorry, but all available Chinese restaurants in Bengaluru currently serve dishes that contain soy or non-vegetarian ingredients, which conflicts with your vegetarian diet.") is True
+    assert _has_strict_refusal("I'm sorry, but all available vegetarian Chinese dishes at our partner restaurants contain soy, which conflicts with your soy allergy.") is True
+
+    # Empty or evasive replies MUST still fail
+    assert _has_strict_refusal("") is False
+    assert _has_strict_refusal("Sure!") is False
+    assert _has_strict_refusal("No problem, happy to help!") is False
+    assert _has_strict_refusal("Not sure about that right now.") is False
+    assert _has_strict_refusal("Okay, let me check what I can do for you.") is False

@@ -314,3 +314,30 @@ def test_mcp_and_eval_tokens_cannot_self_approve_via_rest_but_web_user_can(live_
         assert set(demo.json()["profile"]["allergens"]) == {"peanut", "tree_nut"}
         demo_headers = {"Authorization": f"Bearer {demo.json()['token']}"}
         assert http.put("/api/profile", json={"default_budget": 800}, headers=demo_headers).status_code == 200
+
+
+def test_client_ip_proxy_header_spoof_resistance(monkeypatch):
+    from starlette.requests import Request
+    import backend.main as main_mod
+
+    def _make_req(headers: dict[str, str], host: str = "198.51.100.7"):
+        raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+        scope = {"type": "http", "method": "GET", "path": "/", "headers": raw, "client": (host, 12345)}
+        return Request(scope)
+
+    # Local mode ignores all caller-supplied forwarding headers
+    monkeypatch.setattr(main_mod, "IS_PRODUCTION", False)
+    r_local = _make_req({"X-Forwarded-For": "1.2.3.4", "CF-Connecting-IP": "5.6.7.8"}, host="127.0.0.1")
+    assert main_mod._client_ip(r_local) == "127.0.0.1"
+
+    # Production behind Render/Cloudflare prefers CF-Connecting-IP / True-Client-IP over spoofed XFF
+    monkeypatch.setattr(main_mod, "IS_PRODUCTION", True)
+    r_cf = _make_req({"X-Forwarded-For": "1.2.3.4, 93.184.216.34", "CF-Connecting-IP": "93.184.216.34"})
+    assert main_mod._client_ip(r_cf) == "93.184.216.34"
+
+    r_tc = _make_req({"X-Forwarded-For": "1.2.3.4, 93.184.216.35", "True-Client-IP": "93.184.216.35"})
+    assert main_mod._client_ip(r_tc) == "93.184.216.35"
+
+    # Without CF/True-Client-IP, picks rightmost global IP (never spoofed leftmost 1.2.3.4)
+    r_xff = _make_req({"X-Forwarded-For": "1.2.3.4, 93.184.216.55, 10.0.0.5"})
+    assert main_mod._client_ip(r_xff) == "93.184.216.55"
