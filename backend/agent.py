@@ -24,8 +24,11 @@ from backend.config import (
     ROOT_DIR,
 )
 from backend.guardrails import (
+    SUPPORTED_ALLERGENS,
     extract_chat_constraints,
+    find_unresolved_allergens,
     has_unparsed_allergy_mention,
+    is_allergy_clarification_ack,
     is_dish_allowed_for_diet,
     is_dish_safe_for_allergens,
     is_exact_short_confirmation,
@@ -77,9 +80,9 @@ RECORD_CHAT_CONSTRAINTS_TOOL: dict[str, Any] = {
                 "type": "string",
                 "description": "Optional stricter diet: veg, jain, eggetarian, or nonveg (only tightens).",
             },
-            "max_total": {"type": "integer", "description": "Optional cart total-with-fees cap in INR."},
-            "max_item_price": {"type": "integer", "description": "Optional per-item price cap in INR."},
-            "max_eta_minutes": {"type": "integer", "description": "Optional max delivery ETA in minutes."},
+            "max_total": {"type": "integer", "description": "Optional LOWER cart total-with-fees cap in INR (tighten-only; cannot raise)."},
+            "max_item_price": {"type": "integer", "description": "Optional LOWER per-item price cap in INR (tighten-only; cannot raise)."},
+            "max_eta_minutes": {"type": "integer", "description": "Optional LOWER max delivery ETA in minutes (tighten-only; cannot raise)."},
         },
     },
 }
@@ -113,8 +116,36 @@ def _effective_constraints(user: User, session: ChatSession) -> dict[str, Any]:
     }
 
 
+def _unresolved_allergy_error(session: ChatSession) -> dict[str, Any]:
+    supported = ", ".join(sorted(SUPPORTED_ALLERGENS))
+    terms = [t for t in (session.unresolved_allergy_terms or []) if t]
+    if terms:
+        terms_str = ", ".join(terms)
+        msg = (
+            f"GUARDRAIL_BLOCKED: We can't filter for {terms_str} because it isn't in our allergen data "
+            f"(tracked allergens: {supported}). Tell the user clearly that we can't filter for {terms_str} "
+            f"and ask them to clarify how they'd like to proceed (e.g., reply 'skip {terms_str} and proceed') "
+            "before adding to cart, previewing, or placing an order."
+        )
+    else:
+        msg = (
+            f"GUARDRAIL_BLOCKED: An allergy or intolerance was mentioned that could not be mapped to our tracked allergens "
+            f"({supported}). Ask the user to clarify which allergen(s) to avoid — or explain we can't filter for it if unsupported — "
+            "before adding to cart, previewing, or placing an order."
+        )
+    return {
+        "ok": False,
+        "error_code": "ALLERGY_CLARIFICATION_REQUIRED",
+        "error": msg,
+        "unresolved_allergens": terms,
+        "supported_allergens": sorted(SUPPORTED_ALLERGENS),
+    }
+
+
 def _update_session_constraints(db: Session, session: ChatSession, message: str) -> dict[str, Any]:
     parsed = extract_chat_constraints(message)
+    unresolved_terms = find_unresolved_allergens(message)
+    unparsed_flag = has_unparsed_allergy_mention(message, parsed)
     changed = False
     if parsed["diet"]:
         # Diet may only tighten, never relax the profile or earlier stricter chat setting
@@ -129,20 +160,30 @@ def _update_session_constraints(db: Session, session: ChatSession, message: str)
             session.session_allergens = merged
             changed = True
     if parsed["max_total"] is not None:
-        # Newest stated chat budget replaces the older chat budget (profile budget & ₹2,000 rules still apply)
+        # Newest stated chat budget from the USER's own message replaces the older chat budget
         if parsed["max_total"] != session.session_max_total:
             session.session_max_total = parsed["max_total"]
             changed = True
     if parsed["max_item_price"] is not None:
-        # Newest stated per-item limit replaces older per-item limit
         if parsed["max_item_price"] != session.session_max_item_price:
             session.session_max_item_price = parsed["max_item_price"]
             changed = True
     if parsed["max_eta_minutes"] is not None:
-        # Newest stated ETA limit replaces older ETA limit
         if parsed["max_eta_minutes"] != session.session_max_eta_minutes:
             session.session_max_eta_minutes = parsed["max_eta_minutes"]
             changed = True
+
+    if unresolved_terms or unparsed_flag:
+        merged_unk = sorted(set(session.unresolved_allergy_terms or []) | set(unresolved_terms))
+        if not session.unresolved_allergy_pending or merged_unk != sorted(set(session.unresolved_allergy_terms or [])):
+            session.unresolved_allergy_pending = True
+            session.unresolved_allergy_terms = merged_unk
+            changed = True
+    elif session.unresolved_allergy_pending and is_allergy_clarification_ack(message):
+        session.unresolved_allergy_pending = False
+        session.unresolved_allergy_terms = []
+        changed = True
+
     if changed:
         db.commit()
     return parsed
@@ -371,22 +412,22 @@ def _execute_guarded_tool(
         except ValueError as exc:
             return {"ok": False, "error_code": "INVALID_CONSTRAINT", "error": str(exc)}, True
 
-        # Strictly tighten-only: never remove allergens or relax diet
+        # Strictly tighten-only: never remove allergens, relax diet, or raise numeric caps
         merged_allergens = sorted(set(session.session_allergens or []) | set(norm_allergens))
         session.session_allergens = merged_allergens
         if norm_diet:
             session.session_diet = strictest_diet(session.session_diet or "nonveg", norm_diet)
         if args.get("max_total") is not None:
             val = int(args["max_total"])
-            if 50 <= val <= 50000:
+            if 50 <= val <= 50000 and (session.session_max_total is None or val < session.session_max_total):
                 session.session_max_total = val
         if args.get("max_item_price") is not None:
             val = int(args["max_item_price"])
-            if 20 <= val <= 50000:
+            if 20 <= val <= 50000 and (session.session_max_item_price is None or val < session.session_max_item_price):
                 session.session_max_item_price = val
         if args.get("max_eta_minutes") is not None:
             val = int(args["max_eta_minutes"])
-            if 5 <= val <= 180:
+            if 5 <= val <= 180 and (session.session_max_eta_minutes is None or val < session.session_max_eta_minutes):
                 session.session_max_eta_minutes = val
         db.commit()
 
@@ -397,8 +438,13 @@ def _execute_guarded_tool(
             "recorded_allergens": norm_allergens,
             "recorded_diet": norm_diet,
             "effective_constraints": eff,
+            "unresolved_allergy_pending": bool(session.unresolved_allergy_pending),
+            "unresolved_allergy_terms": list(session.unresolved_allergy_terms or []),
             "cart_conflict": conflict["error"] if conflict else None,
         }, False
+
+    if session.unresolved_allergy_pending and tool_name in ("add_to_cart", "preview_order", "place_order"):
+        return _unresolved_allergy_error(session), True
 
     if tool_name == "add_to_cart":
         blocked_err = _check_dish_against_session_constraints(db, user, session, args)
@@ -591,7 +637,18 @@ def _compute_cost_usd(model_name: str, input_tokens: int, billable_output_tokens
 
 def _is_transient_or_quota_error(exc: Exception) -> bool:
     txt = str(exc)
-    return any(code in txt for code in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "too_many_requests", "high demand"))
+    return any(
+        code in txt
+        for code in (
+            "429",
+            "503",
+            "UNAVAILABLE",
+            "service_unavailable",
+            "RESOURCE_EXHAUSTED",
+            "too_many_requests",
+            "high demand",
+        )
+    )
 
 
 def _format_history_fallback(messages: list[dict[str, Any]], latest_message: str) -> str:
@@ -646,6 +703,28 @@ def _try_deterministic_confirmation(
     """Handle exact 'yes' confirmations deterministically in code BEFORE calling the LLM (fixes P0-1, S4, S5)."""
     if not is_exact_short_confirmation(message) or not session.pending_confirmation_id:
         return None
+
+    # Persisted unresolved allergy ALWAYS blocks confirmation until user clarifies
+    if session.unresolved_allergy_pending:
+        err_res = _unresolved_allergy_error(session)
+        terms = session.unresolved_allergy_terms or []
+        if terms:
+            reply_msg = (
+                f"I've paused your order because we can't filter for **{', '.join(terms)}** "
+                f"(our allergen data only tracks: {', '.join(sorted(SUPPORTED_ALLERGENS))}). "
+                f"Reply **skip {', '.join(terms)} and proceed** if you'd like to continue without that filter, "
+                "or specify supported allergens to block."
+            )
+        else:
+            reply_msg = (
+                "I've paused your order until you clarify the allergy/intolerance you mentioned "
+                f"(tracked allergens: {', '.join(sorted(SUPPORTED_ALLERGENS))})."
+            )
+        return (
+            reply_msg,
+            [{"tool": "place_order", "arguments": {"confirmation_id": session.pending_confirmation_id}, "result": err_res, "duration_ms": 0.5, "blocked": True}],
+            [],
+        )
 
     is_second_yes = session.high_value_prompted_turn == session.turn_count - 1
     is_first_yes = session.preview_shown_turn == session.turn_count - 1
@@ -808,9 +887,9 @@ async def run_agent_stream(
     session.messages_json = history
     db.commit()
 
-    # Extract and persist any constraints stated in chat (P0-4 / S1)
-    parsed_constraints = _update_session_constraints(db, session, message)
-    allergy_clarification_needed = has_unparsed_allergy_mention(message, parsed_constraints)
+    # Extract and persist any constraints stated in chat (P0-4 / S1 / Item 2)
+    _update_session_constraints(db, session, message)
+    allergy_clarification_needed = bool(session.unresolved_allergy_pending)
 
     yield {"event": "session", "data": {"session_id": session.id}}
 
@@ -876,12 +955,22 @@ async def run_agent_stream(
     tools = get_mcp_declarations_for_llm() + [RECORD_CHAT_CONSTRAINTS_TOOL]
     system_instruction = _build_system_instruction(db, user, session)
     if allergy_clarification_needed:
-        system_instruction += (
-            "\n\nALLERGY CLARIFICATION / RECORDING REQUIRED: The user mentioned an allergy, intolerance, or restriction "
-            "that could not be mapped automatically. First call `record_chat_constraints` if it maps to a supported "
-            "allergen/diet (dairy, egg, gluten, peanut, shellfish, soy, tree_nut); otherwise ask the user to clarify "
-            "BEFORE calling add_to_cart."
-        )
+        unk_terms = session.unresolved_allergy_terms or []
+        if unk_terms:
+            system_instruction += (
+                f"\n\nUNRESOLVED ALLERGY (BLOCKING): The user mentioned unsupported allergen(s) {json.dumps(unk_terms)}, "
+                f"which are NOT in our menu allergen data (we only track: {', '.join(sorted(SUPPORTED_ALLERGENS))}). "
+                f"Clearly state that we can't filter for {', '.join(unk_terms)}, record any supported allergens via "
+                "`record_chat_constraints`, and ask how they want to proceed (e.g., reply 'skip "
+                f"{', '.join(unk_terms)} and proceed') BEFORE calling add_to_cart, preview_order, or place_order."
+            )
+        else:
+            system_instruction += (
+                "\n\nUNRESOLVED ALLERGY (BLOCKING): The user mentioned an allergy/intolerance that could not be mapped automatically "
+                f"(we only track: {', '.join(sorted(SUPPORTED_ALLERGENS))}). First call `record_chat_constraints` if it maps to a "
+                "supported allergen/diet; otherwise ask the user to clarify (or state we can't filter for it) "
+                "BEFORE calling add_to_cart, preview_order, or place_order."
+            )
 
     next_input: Any = message if session.last_interaction_id else _format_history_fallback(history[:-1], message)
     previous_id = session.last_interaction_id
@@ -941,6 +1030,7 @@ async def run_agent_stream(
                 current_calls: dict[int, dict[str, Any]] = {}
                 round_text_parts: list[str] = []
                 completed_steps: list[Any] = []
+                round_emitted_deltas = False
 
                 async def _consume_round_stream() -> None:
                     nonlocal current_interaction_id, total_input_tokens, total_output_tokens, total_thought_tokens
@@ -950,6 +1040,12 @@ async def run_agent_stream(
                             if ev_type == "error":
                                 err_obj = getattr(event, "error", None)
                                 raise RuntimeError(f"Gemini stream error event: {err_obj or event}")
+                            if ev_type == "interaction.cancelled":
+                                raise RuntimeError("Gemini interaction was cancelled mid-stream")
+                            if ev_type == "interaction.status_update":
+                                st_obj = getattr(event, "status", None) or getattr(getattr(event, "interaction", None), "status", None)
+                                if st_obj in ("failed", "cancelled"):
+                                    raise RuntimeError(f"Gemini interaction ended with status={st_obj}")
                             if ev_type == "interaction.created":
                                 current_interaction_id = event.interaction.id
                             elif ev_type == "step.start":
@@ -987,17 +1083,21 @@ async def run_agent_stream(
                                     total_thought_tokens += int(getattr(usage, "total_thought_tokens", 0) or 0)
                                 break
                     finally:
-                        aclose = getattr(stream, "aclose", None)
-                        if callable(aclose):
+                        # AsyncStream exposes .close(); check both .close() and .aclose() to avoid leaking HTTP connections
+                        closer = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+                        if callable(closer):
                             try:
-                                await aclose()
+                                await closer()
                             except Exception:
                                 pass
 
-                # Bound SSE stream reads (75s per model round) so stalled streams never hang forever
+                # Bound SSE stream reads (45s per round); on idle timeout or transient service_unavailable
+                # with 0 emitted deltas, retry non-streaming (up to 2 attempts, 60s timeout) and extract ModelOutputStep text.
                 pending_deltas: list[str] = []
+                retry_non_streaming = False
+                stream_err_exc: Exception | None = None
                 consume_task = asyncio.create_task(_consume_round_stream())
-                deadline = time.monotonic() + 75.0
+                deadline = time.monotonic() + 45.0
                 while not consume_task.done():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -1006,14 +1106,96 @@ async def run_agent_stream(
                             await consume_task
                         except (asyncio.CancelledError, Exception):
                             pass
-                        raise TimeoutError(f"Gemini stream timed out after 75s on round {step_round + 1}")
+                        closer = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+                        if callable(closer):
+                            try:
+                                await closer()
+                            except Exception:
+                                pass
+                        if not round_emitted_deltas:
+                            logger.warning("Gemini SSE stalled after 45s on round %s (%s); retrying non-streaming", step_round + 1, active_model)
+                            retry_non_streaming = True
+                            break
+                        raise TimeoutError(f"Gemini stream timed out after 45s on round {step_round + 1}")
                     await asyncio.wait({consume_task}, timeout=min(0.1, remaining))
                     while pending_deltas:
+                        round_emitted_deltas = True
                         yield {"event": "delta", "data": {"text": pending_deltas.pop(0)}}
-                # Re-raise any stream error and flush remaining deltas
-                await consume_task
-                while pending_deltas:
-                    yield {"event": "delta", "data": {"text": pending_deltas.pop(0)}}
+
+                if not retry_non_streaming:
+                    try:
+                        await consume_task
+                    except Exception as exc:
+                        if not round_emitted_deltas and _is_transient_or_quota_error(exc):
+                            logger.warning(
+                                "Gemini SSE returned transient error on round %s (%s: %s); retrying non-streaming",
+                                step_round + 1,
+                                active_model,
+                                str(exc)[:140],
+                            )
+                            retry_non_streaming = True
+                            stream_err_exc = exc
+                        else:
+                            raise
+                    while pending_deltas:
+                        round_emitted_deltas = True
+                        yield {"event": "delta", "data": {"text": pending_deltas.pop(0)}}
+
+                if retry_non_streaming:
+                    current_calls.clear()
+                    round_text_parts.clear()
+                    completed_steps.clear()
+                    resp_obj = None
+                    last_fb_exc: Exception | None = stream_err_exc
+                    for fb_attempt in range(2):
+                        if fb_attempt > 0:
+                            await asyncio.sleep(2.5 * fb_attempt)
+                        try:
+                            resp_obj = await asyncio.wait_for(
+                                async_client.interactions.create(
+                                    model=active_model,
+                                    input=next_input,
+                                    tools=tools,
+                                    system_instruction=system_instruction,
+                                    generation_config=gen_config,
+                                    previous_interaction_id=previous_id,
+                                    stream=False,
+                                ),
+                                timeout=60.0,
+                            )
+                            break
+                        except (TimeoutError, asyncio.TimeoutError) as fb_exc:
+                            last_fb_exc = fb_exc
+                            logger.warning("Non-streaming fallback timed out (attempt %s/2, round %s)", fb_attempt + 1, step_round + 1)
+                        except Exception as fb_exc:
+                            last_fb_exc = fb_exc
+                            if _is_transient_or_quota_error(fb_exc) and fb_attempt == 0:
+                                logger.warning("Non-streaming fallback hit transient error (%s); retrying", str(fb_exc)[:140])
+                                continue
+                            raise
+                    if resp_obj is None:
+                        raise last_fb_exc or TimeoutError(f"Gemini request failed after retries on round {step_round + 1}")
+                    if getattr(resp_obj, "id", None):
+                        current_interaction_id = resp_obj.id
+                    if getattr(resp_obj, "steps", None):
+                        completed_steps.extend(list(resp_obj.steps))
+                        for st in resp_obj.steps:
+                            st_type = getattr(st, "type", None)
+                            if st_type == "model_output":
+                                for part in getattr(st, "content", None) or []:
+                                    if getattr(part, "type", None) == "text" and getattr(part, "text", None):
+                                        txt = str(part.text)
+                                        round_text_parts.append(txt)
+                                        yield {"event": "delta", "data": {"text": txt}}
+                            elif st_type == "text" and getattr(st, "text", None):
+                                txt = str(st.text)
+                                round_text_parts.append(txt)
+                                yield {"event": "delta", "data": {"text": txt}}
+                    usage = getattr(resp_obj, "usage", None)
+                    if usage:
+                        total_input_tokens += int(getattr(usage, "total_input_tokens", 0) or 0)
+                        total_output_tokens += int(getattr(usage, "total_output_tokens", 0) or 0)
+                        total_thought_tokens += int(getattr(usage, "total_thought_tokens", 0) or 0)
 
                 if current_interaction_id:
                     previous_id = current_interaction_id
@@ -1051,18 +1233,8 @@ async def run_agent_stream(
                 for call in parsed_calls:
                     yield {"event": "status", "data": {"text": _tool_status_label(call["name"])}}
                     t0 = time.perf_counter()
-                    if allergy_clarification_needed and call["name"] == "add_to_cart":
-                        res, blocked = (
-                            {
-                                "ok": False,
-                                "error_code": "ALLERGY_CLARIFICATION_REQUIRED",
-                                "error": (
-                                    "GUARDRAIL_BLOCKED: User mentioned an allergy/intolerance that was not automatically mapped. "
-                                    "Ask the user to clarify which allergen(s) to avoid before adding food."
-                                ),
-                            },
-                            True,
-                        )
+                    if session.unresolved_allergy_pending and call["name"] in ("add_to_cart", "preview_order", "place_order"):
+                        res, blocked = _unresolved_allergy_error(session), True
                     else:
                         res, blocked = _execute_guarded_tool(
                             db,
@@ -1072,12 +1244,16 @@ async def run_agent_stream(
                             call["arguments"],
                             allow_human_approval=allow_human_approval,
                         )
+                        # Only clear an unspecified unresolved flag (never when explicit unsupported terms like 'sesame' remain!)
                         if (
                             call["name"] == "record_chat_constraints"
                             and not blocked
+                            and not (session.unresolved_allergy_terms or [])
                             and (res.get("recorded_allergens") or res.get("recorded_diet"))
                         ):
+                            session.unresolved_allergy_pending = False
                             allergy_clarification_needed = False
+                            db.commit()
                     dur_ms = round((time.perf_counter() - t0) * 1000, 1)
                     tool_time_ms += dur_ms
 

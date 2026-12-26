@@ -264,10 +264,82 @@ _CLEARANCE_AFTER_ALLERGEN_RE = re.compile(
     rf"\b({_ALLERGEN_KEY_GROUP})\s+(?:is|are)\s+(?:fine|ok|okay|good|allowed|totally\s+fine)\b",
     re.IGNORECASE,
 )
-_ALLERGY_MENTION_RE = re.compile(
-    r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|can'?t\s+have|cannot\s+have|makes?\s+me\s+sick"
-    r"|hives|rash(?:es)?|reaction|celiac|coeliac|se\s+(?:problem|dikkat|pareshani)|nahi\s+chahiye"
-    r"|nothing\s+with|hold\s+the|vegan)\b",
+_ALLERGEN_ANY_RE = re.compile(rf"\b({_ALLERGEN_KEY_GROUP})\b", re.IGNORECASE)
+_SENTENCE_STRONG_ALLERGY_OR_AVOID_RE = re.compile(
+    r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|sensitiv(?:e|ity)|celiac|coeliac"
+    r"|hives|rash(?:es)?|reaction(?:s)?|makes?\s+me\s+sick"
+    r"|se\s+(?:allerg(?:y|ic)|problem|dikkat|pareshani|issue)|suit\s+nahi|nahi\s+chahiye|nahin\s+chahiye|mat\s+(?:daalna|dalna)"
+    r"|avoid|exclude|skip|without|bina|nothing\s+with|hold\s+(?:the\s+)?"
+    r"|don'?t\s+(?:add|include|put|give)|do\s+not\s+(?:add|include|put|give)"
+    r"|can'?t\s+(?:eat|have|take|consume|tolerate)|cannot\s+(?:eat|have|take|consume|tolerate)"
+    r"|don'?t\s+(?:eat|have|take|consume|tolerate)|do\s+not\s+(?:eat|have|take|consume|tolerate))\b"
+    rf"|\b(?:{_ALLERGEN_KEY_GROUP})[\s-]+free\b",
+    re.IGNORECASE,
+)
+_NO_ALLERGEN_START_RE = re.compile(
+    rf"\bno[ \t]+(?:any[ \t]+|all[ \t]+)?(?:[a-z]+[ \t]+(?:and|or|as\s+well\s+as|also|,)[ \t]+)*(?:{_ALLERGEN_KEY_GROUP})\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_ALLERGY_LIST_RE = re.compile(
+    r"\b(?:allerg(?:y|ic)[ \t]+to|intoleran(?:t|ce)[ \t]+to|sensitiv(?:e|ity)[ \t]+to"
+    r"|(?:get[ \t]+)?(?:hives|rash|rashes|sick|reactions?)[ \t]+(?:from|to))[ \t]+([^.!?;—–-]+)",
+    re.IGNORECASE,
+)
+_EXPLICIT_ALLERGY_PREFIX_RE = re.compile(
+    r"(?:^|[,;])[ \t]*(?:(?:i|my)[ \t]+(?:have|am|'m)[ \t]+(?:a[ \t]+|an[ \t]+)?)?([^.!?;—–,-]+?)[ \t]+"
+    r"(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|sensitiv(?:e|ity)|makes?[ \t]+me[ \t]+sick"
+    r"|se[ \t]+(?:allerg(?:y|ic)|problem|dikkat|pareshani|issue))\b",
+    re.IGNORECASE,
+)
+_CASUAL_AVOID_LIST_RE = re.compile(
+    r"\b(?:no|without|avoid|exclude|skip|bina|nothing[ \t]+with|hold[ \t]+(?:the)?|"
+    r"don'?t[ \t]+(?:add|include|put|give)(?:[ \t]+any)?|"
+    r"do[ \t]+not[ \t]+(?:add|include|put|give)(?:[ \t]+any)?)[ \t]+([^.!?;—–-]+)",
+    re.IGNORECASE,
+)
+_LIST_STOP_CLAUSE_RE = re.compile(
+    r"\b(?:order|get\s+me|show\s+me|find\s+me|bring\s+me|make\s+it|want|need|would\s+like|looking\s+for|"
+    r"under|below|within|budget|can\s+you|please\s+order|tell\s+me|deliver|arrives?)\b",
+    re.IGNORECASE,
+)
+_ALLERGY_STOPWORDS = {
+    "i", "am", "m", "im", "have", "has", "had", "a", "an", "the", "my", "me", "to", "of", "with", "from",
+    "for", "in", "on", "at", "is", "are", "was", "were", "be", "been", "it", "this", "that", "these", "those",
+    "and", "or", "as", "well", "also", "along", "plus", "too", "nor", "neither", "aur", "ya", "se", "hai", "hain",
+    "mujhe", "muje", "please", "pls", "plz", "any", "all", "some", "very", "severe", "mild", "bad", "really",
+    "just", "only", "literally", "even", "still", "not", "no", "none", "nothing", "anything", "something",
+    "food", "foods", "dish", "dishes", "item", "items", "ingredient", "ingredients", "meal", "meals", "dinner",
+    "lunch", "breakfast", "snack", "snacks", "dessert", "desserts", "can", "cant", "cannot", "dont", "don",
+    "do", "did", "t", "eat", "have", "take", "consume", "tolerate", "add", "include", "put", "give", "avoid",
+    "exclude", "skip", "without", "bina", "hold", "nahi", "nahin", "chahiye", "mat", "daalna", "dalna",
+    "allergy", "allergic", "allergies", "intolerant", "intolerance", "sensitive", "sensitivity", "reaction",
+    "reactions", "hives", "rash", "rashes", "sick", "makes", "make", "get", "gets", "problem", "dikkat",
+    "pareshani", "issue", "suit", "celiac", "coeliac", "vegan", "veg", "vegetarian", "jain", "nonveg", "non",
+    "meat", "chicken", "mutton", "beef", "pork", "fish", "thanks", "thank", "you", "today", "now", "right",
+    "like", "want", "need", "know", "sure", "okay", "ok", "fine", "good", "allowed", "totally", "free", "trace",
+    "traces", "contained", "contains", "contain", "other", "others", "stuff", "things", "product", "products",
+    "spicy", "sweet", "hot", "cold", "light", "heavy", "tasty", "yummy", "nice", "under", "below", "within",
+    "budget", "rs", "inr", "min", "mins", "minute", "minutes", "rupees", "each", "per", "two", "one", "three",
+    "because", "since", "so", "but", "however", "actually", "maybe", "might", "about", "here", "there", "more",
+    "less", "order", "ordered", "ordering", "something", "anything", "everything", "nothing", "else", "please",
+    "including", "especially", "specifically", "strictly", "kind", "type", "sort", "form", "based", "related",
+    "been", "having", "got", "feeling", "feel", "cause", "causes", "caused", "gives", "give", "really", "super",
+}
+_NON_ALLERGEN_PREFERENCES = {
+    "onion", "onions", "garlic", "sugar", "salt", "ice", "oil", "spice", "spices", "chilli", "chili", "pepper",
+    "coriander", "cilantro", "tomato", "tomatoes", "potato", "potatoes", "ginger", "msg", "masala", "root",
+    "mayo", "sauce", "gravy", "pickle", "salad", "lemon", "lime", "mint", "curry", "leaves", "rice", "bread",
+    "roti", "naan", "dal", "paneer", "biryani", "dosa", "idli", "pasta", "noodles", "pizza", "burger",
+}
+_ALLERGY_ACK_RE = re.compile(
+    r"\b(?:skip|ignore|without\s+filtering|can'?t\s+filter|proceed\s+without|continue\s+without|"
+    r"order\s+anyway|continue\s+anyway|go\s+ahead\s+anyway|proceed\s+anyway|"
+    r"i\s+understand|understood|never\s*mind|no\s+problem.*proceed|that'?s\s+(?:fine|ok|okay).*?(?:proceed|order|go\s+ahead)|"
+    r"just\s+(?:avoid|block|exclude|filter)\s+(?:the\s+)?(?:supported|known|other|" + _ALLERGEN_KEY_GROUP + r"))\b",
+    re.IGNORECASE,
+)
+_LIST_CONNECTOR_SPLIT_RE = re.compile(
+    r"\s*(?:,|/|&|\band\b|\bor\b|\bas\s+well\s+as\b|\balong\s+with\b|\balso\b|\bplus\b|\bnor\b|\baur\b|\bya\b|\bincluding\b)\s*",
     re.IGNORECASE,
 )
 
@@ -340,19 +412,18 @@ _CHAT_DIET_EGG_RE = re.compile(
 
 
 def _extract_allergens_from_list_phrase(phrase: str) -> list[str]:
-    """Parse comma/'and'/'or'/'aur' separated allergen list, stopping at non-allergen words."""
-    # Trim polite lead-in words on first token and split connectors
+    """Parse allergen list separated by commas/'and'/'or'/'as well as'/'also'/'along with'/'aur'."""
     cleaned = re.sub(r"\b(?:any|all|the|traces\s+of)\b", " ", phrase.strip().lower())
-    parts = re.split(r"\s*(?:,|/|&|\band\b|\bor\b|\baur\b|\bya\b|\bplus\b)\s*", cleaned)
+    parts = _LIST_CONNECTOR_SPLIT_RE.split(cleaned)
     found: list[str] = []
     for part in parts:
         tok = re.sub(r"\s+", " ", part.strip())
         if not tok:
             continue
-        # Strip trailing filler like "please"/"pls" attached directly to last allergen
-        tok_clean = re.sub(r"\s+(?:please|pls|plz|for\s+me|today|thanks|thank\s+you)$", "", tok).strip()
-        # Strip leading filler on Hinglish phrases like "mujhe peanut"
-        tok_clean = re.sub(r"^(?:mujhe|muje|i\s+have|also|even|literally)\s+", "", tok_clean).strip()
+        # Strip trailing filler like "please"/"pls"/"too" attached directly to last allergen
+        tok_clean = re.sub(r"\s+(?:please|pls|plz|too|for\s+me|today|thanks|thank\s+you)$", "", tok).strip()
+        # Strip leading filler on Hinglish/English phrases like "mujhe peanut" or "also soy"
+        tok_clean = re.sub(r"^(?:mujhe|muje|i\s+have|also|even|literally|plus|well\s+as)\s+", "", tok_clean).strip()
         if tok_clean in ALLERGEN_ALIASES:
             for norm in ALLERGEN_ALIASES[tok_clean]:
                 if norm not in found:
@@ -361,7 +432,6 @@ def _extract_allergens_from_list_phrase(phrase: str) -> list[str]:
             # Stop once we hit a non-allergen clause (e.g. "order biryani") unless we haven't matched anything yet
             if found:
                 break
-            # Check if phrase starts with a known allergen followed by filler like "at all"
             words = tok_clean.split()
             matched_prefix = False
             for n in (2, 1):
@@ -445,6 +515,16 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
         for match in _CHAT_NOUN_ALLERGY_PATTERN.finditer(cl):
             _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
 
+    # Sentence-level sweep: whenever a sentence mentions an allergy or avoidance,
+    # capture every known allergen in that sentence (over-blocking is acceptable).
+    for sentence in re.split(r"[.!?;]+", raw):
+        sent = sentence.strip()
+        if not sent:
+            continue
+        if _SENTENCE_STRONG_ALLERGY_OR_AVOID_RE.search(sent) or _NO_ALLERGEN_START_RE.search(sent):
+            for match in _ALLERGEN_ANY_RE.finditer(sent):
+                _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
+
     if re.search(r"\beggless\b", raw, re.IGNORECASE):
         _add(("egg",))
     if re.search(r"\b(?:celiac|coeliac)\b", raw, re.IGNORECASE):
@@ -496,10 +576,133 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
     }
 
 
-def has_unparsed_allergy_mention(text: str | None, parsed: dict[str, Any]) -> bool:
-    """Backstop (S1): return True when user mentions an allergy/intolerance/vegan phrasing we could not map."""
+_ALLERGY_MENTION_RE = re.compile(
+    r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|can'?t\s+have|cannot\s+have|makes?\s+me\s+sick"
+    r"|hives|rash(?:es)?|reaction|celiac|coeliac|se\s+(?:problem|dikkat|pareshani)|nahi\s+chahiye"
+    r"|nothing\s+with|hold\s+the|vegan)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_unknown_allergen_tokens(phrase: str, *, allow_preferences: bool = False) -> tuple[list[str], bool]:
+    """Return (unknown_terms, saw_known_allergen) from an allergy/avoidance list phrase."""
+    stop_match = _LIST_STOP_CLAUSE_RE.search(phrase)
+    trimmed = phrase[: stop_match.start()] if stop_match else phrase
+    unknown: list[str] = []
+    saw_known = False
+    for seg in _LIST_CONNECTOR_SPLIT_RE.split(trimmed.lower()):
+        cleaned = re.sub(r"[^a-z\s-]", " ", seg)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            continue
+        if cleaned in ALLERGEN_ALIASES:
+            saw_known = True
+            continue
+        # Remove leading/trailing stopwords while preserving multi-word unknown allergens like "pine nut"
+        words = [w for w in cleaned.split() if w not in _ALLERGY_STOPWORDS]
+        if not words:
+            continue
+        # Check if any remaining single word or bigram is a known allergen alias
+        remaining: list[str] = []
+        i = 0
+        while i < len(words):
+            matched = False
+            for n in (2, 1):
+                if i + n <= len(words):
+                    cand = " ".join(words[i : i + n])
+                    if cand in ALLERGEN_ALIASES:
+                        saw_known = True
+                        i += n
+                        matched = True
+                        break
+            if not matched:
+                remaining.append(words[i])
+                i += 1
+        if remaining:
+            term = " ".join(remaining[:2]).strip()
+            if term and (allow_preferences or term not in _NON_ALLERGEN_PREFERENCES):
+                if term not in unknown:
+                    unknown.append(term)
+    return unknown, saw_known
+
+
+def find_unresolved_allergens(text: str | None) -> list[str]:
+    """Detect unsupported/untracked allergens mentioned in allergy or mixed-avoidance phrases (e.g. 'sesame and peanuts')."""
+    if not text:
+        return []
+    raw = re.sub(r"(\d),(\d{3})\b", r"\1\2", text.strip())
+    cleared: set[str] = set()
+    for m in _CLEARANCE_AFTER_ALLERGEN_RE.finditer(raw):
+        cleared.add(m.group(1).strip().lower())
+
+    found: list[str] = []
+
+    def _record(terms: Iterable[str]) -> None:
+        for t in terms:
+            if t in cleared or t in _NON_ALLERGEN_PREFERENCES and not _has_explicit_allergy_for(raw, t):
+                continue
+            if t not in found:
+                found.append(t)
+
+    def _has_explicit_allergy_for(src: str, tok: str) -> bool:
+        return bool(
+            re.search(rf"\b(?:allerg(?:y|ic)\s+to|intoleran(?:t|ce)\s+to|hives\s+from|rash(?:es)?\s+from)\b[^.!?;]*\b{re.escape(tok)}\b", src, re.IGNORECASE)
+            or re.search(rf"\b{re.escape(tok)}\s+(?:allerg(?:y|ic)|intoleran(?:t|ce)|sensitiv(?:e|ity))\b", src, re.IGNORECASE)
+        )
+
+    for sentence in re.split(r"[.!?;]+", raw):
+        sent = sentence.strip()
+        if not sent:
+            continue
+        for m in _EXPLICIT_ALLERGY_LIST_RE.finditer(sent):
+            unk, _ = _extract_unknown_allergen_tokens(m.group(1), allow_preferences=True)
+            for t in unk:
+                if t not in cleared and t not in found:
+                    found.append(t)
+        # Check prefix patterns inside each comma-free clause first, PLUS whole sentence
+        # when the sentence is a multi-allergen noun list like "peanuts, soy and sesame allergy"
+        # (never crossing into a "..., I am allergic" clause!).
+        for m in _EXPLICIT_ALLERGY_PREFIX_RE.finditer(sent):
+            pref = m.group(1).strip()
+            if re.search(r"\b(?:i\s+am|i'm|i\s+have)\b", pref, re.IGNORECASE):
+                continue
+            unk, _ = _extract_unknown_allergen_tokens(pref, allow_preferences=True)
+            for t in unk:
+                if t not in cleared and t not in found:
+                    found.append(t)
+        multi_noun = re.search(
+            r"^([^.!?;—–]+?)[ \t]+(?:allerg(?:y|ies)|intolerance|sensitivity)\b",
+            sent,
+            re.IGNORECASE,
+        )
+        if multi_noun and "," in multi_noun.group(1) and not re.search(r"\b(?:i\s+am|i'm|i\s+have|please|order|food|chinese|indian|italian|thai)\b", multi_noun.group(1), re.IGNORECASE):
+            unk, _ = _extract_unknown_allergen_tokens(multi_noun.group(1), allow_preferences=True)
+            for t in unk:
+                if t not in cleared and t not in found:
+                    found.append(t)
+        for m in _CASUAL_AVOID_LIST_RE.finditer(sent):
+            seg_text = m.group(1).split(",")[0].strip()
+            unk, saw_known = _extract_unknown_allergen_tokens(seg_text, allow_preferences=False)
+            # In casual "no <list>" / "avoid <list>", flag unknown ingredients when mixed with a known allergen
+            # (e.g. "no sesame and peanuts") while leaving dining prefs ("no onion, I'm allergic to dairy") alone.
+            if unk and saw_known:
+                _record(unk)
+    return found
+
+
+def is_allergy_clarification_ack(text: str | None) -> bool:
+    """True only when user explicitly acknowledges/clarifies proceeding past an unresolved allergen warning."""
     if not text:
         return False
+    return bool(_ALLERGY_ACK_RE.search(text.strip()))
+
+
+def has_unparsed_allergy_mention(text: str | None, parsed: dict[str, Any]) -> bool:
+    """Backstop (S1/Item 2): True when any allergen couldn't be mapped — including mixed phrases like 'sesame and peanuts'."""
+    if not text:
+        return False
+    if find_unresolved_allergens(text):
+        return True
     if not _ALLERGY_MENTION_RE.search(text):
         return False
     return len(parsed.get("allergens") or []) == 0 and parsed.get("diet") is None

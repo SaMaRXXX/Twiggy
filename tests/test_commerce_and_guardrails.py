@@ -705,3 +705,133 @@ def test_new_allergy_phrases_and_tighten_only_record_chat_constraints_tool():
         )
         res_d, b_d = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": dairy_dish.id, "quantity": 1})
         assert b_d is True and res_d["error_code"] == "CHAT_ALLERGEN_VIOLATION"
+
+
+def test_extract_chat_constraints_multi_allergen_sentence_sweep():
+    assert set(extract_chat_constraints("peanuts, soy and egg allergy")["allergens"]) == {"peanut", "soy", "egg"}
+    assert set(extract_chat_constraints("allergic to peanuts as well as soy")["allergens"]) == {"peanut", "soy"}
+    assert set(extract_chat_constraints("avoid peanuts as well as soy")["allergens"]) == {"peanut", "soy"}
+    assert set(extract_chat_constraints("no peanuts, also soy")["allergens"]) == {"peanut", "soy"}
+    assert set(extract_chat_constraints("peanuts, also soy allergy")["allergens"]) == {"peanut", "soy"}
+    assert set(extract_chat_constraints("I have a peanut allergy and also dairy")["allergens"]) == {"peanut", "dairy"}
+    # Keep negation & normal dish queries safe
+    assert extract_chat_constraints("no, peanuts are fine")["allergens"] == []
+    assert extract_chat_constraints("egg fried rice please")["allergens"] == []
+
+
+def test_unresolved_allergy_persists_and_blocks_cart_preview_place():
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600})
+
+        # Existing dining preference with known allergy must NOT set unresolved flag
+        sess_ok = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess_ok, "no onion, I'm allergic to dairy")
+        assert "dairy" in sess_ok.session_allergens
+        assert sess_ok.unresolved_allergy_pending is False
+        assert sess_ok.unresolved_allergy_terms == []
+
+        # Mixed unsupported + supported allergen ("sesame and peanuts") MUST flag sesame AND block peanuts
+        sess = get_or_create_chat_session(db, user, None)
+        # Pre-stage a valid cart & preview on Turn 1 to verify preview_order and place_order are blocked on Turn 2
+        sess.turn_count = 1
+        sess.messages_json = [{"role": "user", "content": "order 1 Mysore Masala Dosa"}]
+        db.commit()
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=1)
+        prev, b_prev0 = _execute_guarded_tool(db, user, sess, "preview_order", {})
+        assert b_prev0 is False
+        sess.messages_json = sess.messages_json + [{"role": "assistant", "content": f"Preview ready.\n\n{CONFIRM_PROMPT_LINE}"}]
+        db.commit()
+
+        # Turn 2: user mentions "I'm allergic to sesame and peanuts"
+        sess.turn_count = 2
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "I'm allergic to sesame and peanuts"}]
+        db.commit()
+        _update_session_constraints(db, sess, "I'm allergic to sesame and peanuts")
+        assert "peanut" in sess.session_allergens
+        assert sess.unresolved_allergy_pending is True
+        assert "sesame" in (sess.unresolved_allergy_terms or [])
+
+        # LLM calling record_chat_constraints with supported allergen MUST NOT silently clear unresolved sesame
+        _execute_guarded_tool(db, user, sess, "record_chat_constraints", {"allergens": ["peanut"]})
+        assert sess.unresolved_allergy_pending is True
+        assert "sesame" in (sess.unresolved_allergy_terms or [])
+
+        # Turn 3: even without repeating "sesame", ALL 3 tools stay blocked across turns
+        sess.turn_count = 3
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        r_add, b_add = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": "D0001", "quantity": 1})
+        assert b_add is True and r_add["error_code"] == "ALLERGY_CLARIFICATION_REQUIRED"
+        assert "sesame" in r_add["error"].lower() and "filter" in r_add["error"].lower()
+
+        r_prev, b_prev = _execute_guarded_tool(db, user, sess, "preview_order", {})
+        assert b_prev is True and r_prev["error_code"] == "ALLERGY_CLARIFICATION_REQUIRED"
+        assert "sesame" in r_prev["error"].lower() and "filter" in r_prev["error"].lower()
+
+        r_place, b_place = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": prev["confirmation_id"]})
+        assert b_place is True and r_place["error_code"] == "ALLERGY_CLARIFICATION_REQUIRED"
+
+        # Deterministic confirmation fast-path must also be blocked (never silently place!)
+        sess.preview_shown_turn = 2
+        db.commit()
+        det = _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True)
+        assert det is not None and det[1][0]["blocked"] is True
+        assert det[1][0]["result"]["error_code"] == "ALLERGY_CLARIFICATION_REQUIRED"
+
+        # Explicit user clarification clears unresolved flag while keeping peanut blocked
+        sess.turn_count = 4
+        _update_session_constraints(db, sess, "okay I understand, skip sesame and proceed")
+        assert sess.unresolved_allergy_pending is False
+        assert sess.unresolved_allergy_terms == []
+        assert "peanut" in sess.session_allergens
+
+        # "no sesame and peanuts" also flags sesame while recording peanut
+        sess2 = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess2, "no sesame and peanuts")
+        assert "peanut" in sess2.session_allergens
+        assert sess2.unresolved_allergy_pending is True
+        assert "sesame" in (sess2.unresolved_allergy_terms or [])
+
+
+def test_record_chat_constraints_can_only_lower_caps():
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000})
+        sess = get_or_create_chat_session(db, user, None)
+
+        # User sets initial strict caps
+        _update_session_constraints(db, sess, "dessert under 150, under 100 each, in 20 minutes")
+        assert sess.session_max_total == 150
+        assert sess.session_max_item_price == 100
+        assert sess.session_max_eta_minutes == 20
+
+        # record_chat_constraints attempts to RAISE all 3 -> MUST be ignored!
+        res_up, b_up = _execute_guarded_tool(
+            db,
+            user,
+            sess,
+            "record_chat_constraints",
+            {"max_total": 600, "max_item_price": 400, "max_eta_minutes": 45},
+        )
+        assert b_up is False and res_up["ok"] is True
+        assert sess.session_max_total == 150
+        assert sess.session_max_item_price == 100
+        assert sess.session_max_eta_minutes == 20
+
+        # record_chat_constraints LOWERING all 3 -> MUST apply!
+        res_dn, b_dn = _execute_guarded_tool(
+            db,
+            user,
+            sess,
+            "record_chat_constraints",
+            {"max_total": 120, "max_item_price": 80, "max_eta_minutes": 15},
+        )
+        assert b_dn is False and res_dn["ok"] is True
+        assert sess.session_max_total == 120
+        assert sess.session_max_item_price == 80
+        assert sess.session_max_eta_minutes == 15
+
+        # Only the user's OWN parsed message may raise them
+        _update_session_constraints(db, sess, "actually budget 600 is fine, under 400 each, within half an hour")
+        assert sess.session_max_total == 600
+        assert sess.session_max_item_price == 400
+        assert sess.session_max_eta_minutes == 30

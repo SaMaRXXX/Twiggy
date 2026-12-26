@@ -152,5 +152,7 @@ class ChatSession(Base):
     session_max_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
     session_max_item_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
     session_max_eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    unresolved_allergy_pending: Mapped[bool] = mapped_column(Boolean, default=False)
+    unresolved_allergy_terms: Mapped[list[str]] = mapped_column(JSON, default=list)
     messages_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

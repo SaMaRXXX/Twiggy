@@ -106,6 +106,8 @@ def _migrate_existing_columns() -> None:
             "session_max_total": "ALTER TABLE chat_sessions ADD COLUMN session_max_total INTEGER",
             "session_max_item_price": "ALTER TABLE chat_sessions ADD COLUMN session_max_item_price INTEGER",
             "session_max_eta_minutes": "ALTER TABLE chat_sessions ADD COLUMN session_max_eta_minutes INTEGER",
+            "unresolved_allergy_pending": f"ALTER TABLE chat_sessions ADD COLUMN unresolved_allergy_pending BOOLEAN DEFAULT {bool_default}",
+            "unresolved_allergy_terms": f"ALTER TABLE chat_sessions ADD COLUMN unresolved_allergy_terms {json_type} DEFAULT '[]'",
         },
     }
     with engine.begin() as conn:
