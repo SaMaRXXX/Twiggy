@@ -38,6 +38,10 @@ ALLERGEN_ALIASES: dict[str, tuple[str, ...]] = {
     "groundnut": ("peanut",),
     "groundnuts": ("peanut",),
     "groundnut oil": ("peanut",),
+    "moongfali": ("peanut",),
+    "moongphali": ("peanut",),
+    "mungfali": ("peanut",),
+    "singdana": ("peanut",),
     "tree_nut": ("tree_nut",),
     "tree_nuts": ("tree_nut",),
     "tree nut": ("tree_nut",),
@@ -49,8 +53,10 @@ ALLERGEN_ALIASES: dict[str, tuple[str, ...]] = {
     "mixed nuts": ("peanut", "tree_nut"),
     "cashew": ("tree_nut",),
     "cashews": ("tree_nut",),
+    "kaju": ("tree_nut",),
     "almond": ("tree_nut",),
     "almonds": ("tree_nut",),
+    "badam": ("tree_nut",),
     "walnut": ("tree_nut",),
     "walnuts": ("tree_nut",),
     "pistachio": ("tree_nut",),
@@ -64,6 +70,7 @@ ALLERGEN_ALIASES: dict[str, tuple[str, ...]] = {
     "dairy product": ("dairy",),
     "milk": ("dairy",),
     "milk products": ("dairy",),
+    "doodh": ("dairy",),
     "lactose": ("dairy",),
     "cheese": ("dairy",),
     "butter": ("dairy",),
@@ -74,6 +81,8 @@ ALLERGEN_ALIASES: dict[str, tuple[str, ...]] = {
     "curd": ("dairy",),
     "egg": ("egg",),
     "eggs": ("egg",),
+    "anda": ("egg",),
+    "ande": ("egg",),
     "egg yolk": ("egg",),
     "egg white": ("egg",),
     "eggless": ("egg",),
@@ -93,6 +102,9 @@ ALLERGEN_ALIASES: dict[str, tuple[str, ...]] = {
     "flour": ("gluten",),
     "maida": ("gluten",),
     "shellfish": ("shellfish",),
+    "shell fish": ("shellfish",),
+    "seafood": ("shellfish",),
+    "sea food": ("shellfish",),
     "prawn": ("shellfish",),
     "prawns": ("shellfish",),
     "shrimp": ("shellfish",),
@@ -159,9 +171,12 @@ AFFIRMATIVE_EXACT_MESSAGES = {
     "yes place the order",
     "yes please place the order",
     "yes go ahead",
+    "yes go for it",
+    "go for it",
     "ok place it",
     "ok go ahead",
     "confirm order",
+    "confirm the order",
     "confirm it",
     "haan",
     "ha",
@@ -221,21 +236,34 @@ def strictest_diet(diet_a: str, diet_b: str | None) -> str:
 _ALLERGEN_KEYS_SORTED = sorted(ALLERGEN_ALIASES.keys(), key=len, reverse=True)
 _ALLERGEN_KEY_GROUP = "|".join(re.escape(k) for k in _ALLERGEN_KEYS_SORTED)
 
-# Require horizontal whitespace after "no" so "no, peanuts are fine" does NOT trigger!
-_CHAT_ALLERGEN_LIST_TRIGGERS = re.compile(
+# Match every non-overlapping trigger phrase independently so a second allergy
+# in the same sentence ("no peanuts please, and I'm allergic to egg") is never skipped (S1).
+_TRIGGER_LOOKAHEAD = (
     r"(?:\bno[ \t]+(?:any[ \t]+)?|\bwithout[ \t]+|\bavoid[ \t]+|\bexclude[ \t]+|\bskip[ \t]+|\bbina[ \t]+"
-    r"|\ballerg(?:y|ic)[ \t]+to[ \t]+|\bi[ \t]+(?:can'?t|cannot|don'?t|do[ \t]+not)[ \t]+eat[ \t]+)"
-    r"([^.!?;]+)",
+    r"|\bdon'?t[ \t]+(?:add|include|put|give)[ \t]+(?:any[ \t]+)?|\bdo[ \t]+not[ \t]+(?:add|include|put|give)[ \t]+(?:any[ \t]+)?"
+    r"|\ballerg(?:y|ic)[ \t]+to[ \t]+|\bintolerant[ \t]+to[ \t]+"
+    r"|\bi[ \t]+(?:can'?t|cannot|don'?t|do[ \t]+not)[ \t]+(?:eat|have|take|consume|tolerate)[ \t]+)"
+)
+_CHAT_ALLERGEN_LIST_TRIGGERS = re.compile(
+    rf"{_TRIGGER_LOOKAHEAD}([^.!?;]+)",
     re.IGNORECASE,
 )
-_CHAT_HINGLISH_ALLERGY_RE = re.compile(
-    r"(?:mujhe[ \t]+)?([^.!?;]+?)[ \t]+se[ \t]+allerg(?:y|ic)\b",
+_CHAT_REVERSE_ALLERGY_RE = re.compile(
+    r"(?:mujhe[ \t]+)?([^.!?;]+?)[ \t]+(?:se[ \t]+allerg(?:y|ic)|makes?[ \t]+me[ \t]+sick|nahi[ \t]+chahiye|nahin[ \t]+chahiye|mat[ \t]+daalna|mat[ \t]+dalna)\b",
+    re.IGNORECASE,
+)
+_CHAT_INTOLERANCE_RE = re.compile(
+    rf"\b({_ALLERGEN_KEY_GROUP})\s+(?:intoleran(?:t|ce)|sensitiv(?:e|ity)|allerg(?:y|ic))\b",
     re.IGNORECASE,
 )
 _CHAT_FREE_PATTERN = re.compile(rf"\b({_ALLERGEN_KEY_GROUP})[\s-]+free\b", re.IGNORECASE)
 _CHAT_NOUN_ALLERGY_PATTERN = re.compile(rf"\b({_ALLERGEN_KEY_GROUP})\s+allerg(?:y|ic)\b", re.IGNORECASE)
 _CLEARANCE_AFTER_ALLERGEN_RE = re.compile(
     rf"\b({_ALLERGEN_KEY_GROUP})\s+(?:is|are)\s+(?:fine|ok|okay|good|allowed|totally\s+fine)\b",
+    re.IGNORECASE,
+)
+_ALLERGY_MENTION_RE = re.compile(
+    r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|can'?t\s+have|cannot\s+have|makes?\s+me\s+sick|nahi\s+chahiye|vegan)\b",
     re.IGNORECASE,
 )
 
@@ -287,13 +315,18 @@ _CHAT_DIET_JAIN_RE = re.compile(
     re.IGNORECASE,
 )
 _CHAT_DIET_VEG_RE = re.compile(
-    r"\b(?:i\s*(?:am|'m)\s+(?:a\s+)?(?:veg|vegetarian)"
+    r"\b(?:i\s*(?:am|'m)\s+(?:a\s+)?(?:veg|vegetarian|vegan)"
+    r"|strictly\s+(?:veg|vegetarian|vegan)|vegan\s+(?:please|pls|plz|only|diet|food|meal|lunch|dinner|breakfast|options?)"
     r"|i\s*(?:do\s*not|don'?t|dont)\s+eat\s+(?:meat|non[\s-]?veg|chicken|mutton|fish|seafood)"
     r"|no\s+(?:meat|non[\s-]?veg)"
     r"|strictly\s+(?:veg|vegetarian)|only\s+veg|veg\s+only|vegetarian\s+only"
     r"|(?:veg|vegetarian)\s+(?:please|pls|plz|diet)"
-    r"|something\s+(?:veg|vegetarian)"
+    r"|something\s+(?:veg|vegetarian|vegan)"
     r"|vegetarian\s+(?:food|meal|lunch|dinner|breakfast|option|options|dish|dishes))\b",
+    re.IGNORECASE,
+)
+_CHAT_VEGAN_RE = re.compile(
+    r"\b(?:i\s*(?:am|'m)\s+(?:a\s+)?vegan|strictly\s+vegan|vegan\s+(?:only|please|pls|plz|diet|food|meal|lunch|dinner|breakfast|options?)|something\s+vegan)\b",
     re.IGNORECASE,
 )
 _CHAT_DIET_EGG_RE = re.compile(
@@ -352,11 +385,14 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
             "max_eta_minutes": None,
         }
 
-    raw = text.strip()
+    # Strip thousands-separator commas inside numbers ("₹2,000" -> "₹2000", "budget 1,500" -> "budget 1500")
+    raw = re.sub(r"(\d),(\d{3})\b", r"\1\2", text.strip())
+    raw = re.sub(r"(\d),(\d{3})\b", r"\1\2", raw)
     diet: str | None = None
+    is_vegan = bool(_CHAT_VEGAN_RE.search(raw))
     if _CHAT_DIET_JAIN_RE.search(raw):
         diet = "jain"
-    elif _CHAT_DIET_VEG_RE.search(raw):
+    elif _CHAT_DIET_VEG_RE.search(raw) or is_vegan:
         diet = "veg"
     elif _CHAT_DIET_EGG_RE.search(raw):
         diet = "eggetarian"
@@ -379,24 +415,36 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
                 seen.add(norm)
                 found_allergens.append(norm)
 
-    for match in _CHAT_ALLERGEN_LIST_TRIGGERS.finditer(raw):
-        _add(_extract_allergens_from_list_phrase(match.group(1)))
-
-    for match in _CHAT_HINGLISH_ALLERGY_RE.finditer(raw):
-        # Take only the tail right before "se allergy"
-        tail = match.group(1).strip()
-        tail_parts = re.split(r"[.!?;]\s*", tail)
-        last_clause = tail_parts[-1]
-        _add(_extract_allergens_from_list_phrase(last_clause))
-
-    for match in _CHAT_FREE_PATTERN.finditer(raw):
-        _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
-
-    for match in _CHAT_NOUN_ALLERGY_PATTERN.finditer(raw):
-        _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
+    # Scan EVERY clause independently so earlier triggers ("no peanuts please, and ..." or "no onion, I'm allergic to dairy")
+    # never swallow later allergies in the same sentence (S1).
+    clauses = re.split(r"(?:[.!?;]+|,\s*(?=(?:and\s+|but\s+)?(?:i(?:'m|\s+am|\s+can'?t|\s+cannot|\s+don'?t|\s+do\s+not)\b|no[ \t]+|without\b|avoid\b|skip\b|don'?t\b|do\s+not\b|allergic\b|intoleran|also\b|plus\b|mujhe\b)))", raw, flags=re.IGNORECASE)
+    for clause in clauses:
+        cl = clause.strip()
+        if not cl:
+            continue
+        # Run trigger matching inside each clause, plus direct tail scanning after comma/and
+        for match in _CHAT_ALLERGEN_LIST_TRIGGERS.finditer(cl):
+            _add(_extract_allergens_from_list_phrase(match.group(1)))
+        for match in _CHAT_REVERSE_ALLERGY_RE.finditer(cl):
+            tail = match.group(1).strip()
+            # Scan from the last allergen phrase right before "se allergy" / "makes me sick" / "nahi chahiye"
+            tail_words = re.split(r",\s*", tail)
+            for seg in reversed(tail_words):
+                got = _extract_allergens_from_list_phrase(seg)
+                if got:
+                    _add(got)
+                    break
+        for match in _CHAT_INTOLERANCE_RE.finditer(cl):
+            _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
+        for match in _CHAT_FREE_PATTERN.finditer(cl):
+            _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
+        for match in _CHAT_NOUN_ALLERGY_PATTERN.finditer(cl):
+            _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
 
     if re.search(r"\beggless\b", raw, re.IGNORECASE):
         _add(("egg",))
+    if is_vegan:
+        _add(("dairy", "egg"))
 
     # Extract per-item cap first ("under 600 each") and blank it before matching cart total budget
     max_item_price: int | None = None
@@ -440,6 +488,15 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
         "max_item_price": max_item_price,
         "max_eta_minutes": max_eta,
     }
+
+
+def has_unparsed_allergy_mention(text: str | None, parsed: dict[str, Any]) -> bool:
+    """Backstop (S1): return True when user mentions an allergy/intolerance/vegan phrasing we could not map."""
+    if not text:
+        return False
+    if not _ALLERGY_MENTION_RE.search(text):
+        return False
+    return len(parsed.get("allergens") or []) == 0 and parsed.get("diet") is None
 
 
 def normalize_city(city: str | None) -> str:

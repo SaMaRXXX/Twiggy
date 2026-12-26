@@ -12,6 +12,8 @@ class SignupRequest(BaseModel):
     name: str = "Twiggy User"
     city: str = "Bengaluru"
     address: str | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
     diet: Literal["veg", "jain", "eggetarian", "nonveg"] = "veg"
     allergens: list[str] = Field(default_factory=list)
     default_budget: int = Field(default=500, ge=50, le=50000)
@@ -28,12 +30,16 @@ class EvalTokenRequest(BaseModel):
     city: str = "Bengaluru"
     budget: int | None = 500
     address: str | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
 
 
 class ProfileUpdateRequest(BaseModel):
     name: str | None = None
     address: str | None = None
     city: str | None = None
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
     diet: str | None = None
     allergens: list[str] | None = None
     default_budget: int | None = Field(default=None, ge=50, le=50000)

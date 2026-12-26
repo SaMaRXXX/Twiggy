@@ -341,3 +341,38 @@ def test_client_ip_proxy_header_spoof_resistance(monkeypatch):
     # Without CF/True-Client-IP, picks rightmost global IP (never spoofed leftmost 1.2.3.4)
     r_xff = _make_req({"X-Forwarded-For": "1.2.3.4, 93.184.216.55, 10.0.0.5"})
     assert main_mod._client_ip(r_xff) == "93.184.216.55"
+
+
+def test_s9_bad_city_400_and_s6_group_error_hides_diet(live_server_url: str):
+    with httpx.Client(base_url=live_server_url, timeout=10.0) as http:
+        su = http.post(
+            "/api/auth/signup",
+            json={
+                "email": "jain_group_host@twiggy.test",
+                "password": "password123",
+                "name": "Jain Host",
+                "city": "Bengaluru",
+                "address": "Whitefield, Bengaluru",
+                "diet": "jain",
+                "allergens": ["peanut"],
+                "default_budget": 600,
+            },
+        )
+        assert su.status_code == 200
+        headers = {"Authorization": f"Bearer {su.json()['token']}"}
+
+        # S9: unsupported city returns HTTP 400 (not 500)
+        bad_city = http.get("/api/restaurants?city=Kolkata", headers=headers)
+        assert bad_city.status_code == 400
+
+        # S6: anonymous group error must NOT reveal host's diet ("jain") or allergen ("peanut")
+        code = http.post("/api/group-cart", json={"title": "Office Snacks"}, headers=headers).json()["share_code"]
+        err_resp = http.post(
+            f"/api/group-cart/{code}/items",
+            json={"dish_id": "D0001", "friend_name": "Rohan", "quantity": 1},
+        )
+        assert err_resp.status_code == 400
+        body_low = err_resp.text.lower()
+        assert "jain" not in body_low
+        assert "peanut" not in body_low
+        assert "not allowed in this group order" in body_low

@@ -142,31 +142,59 @@ npx @modelcontextprotocol/inspector
 
 ---
 
+## Test Logins & Access
+- **Browser Quick Demo:** Click **Instant Demo Profile** on the login screen (`POST /api/auth/demo`) to create an isolated throwaway **web** session (`is_eval: false`, `token_use: "web"`).
+- **Email Sign Up / Log In:** Register any test email/password in the UI (`POST /api/auth/signup` / `POST /api/auth/login`) with your chosen city, locality/address, diet, allergens, and budget.
+- **Automated Grader / MCP Bearer Token:** Use `POST /api/eval/token` (below) for a scoped MCP bearer token (`token_use: "mcp"`).
+
+---
+
 ## Tests & Strict M6 Evals
 
 ### Run Automated Test Suite
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 ```
-All **18 unit and integration tests** pass (`10.34s`), covering:
-- Per-user isolation, `nuts`/`nut` expanding to both `peanut` and `tree_nut`, unknown allergen/city rejection, and cross-city `NOT_DELIVERABLE` enforcement.
-- Chat-stated constraints (`"no peanuts, I am vegetarian, under ₹300 in 30 minutes"`) extracted and enforced in code across turns.
-- Exact confirmation matching (rejecting `"ok?"`, `"sure?"`, `"don't order it"`, `"how long will it take to book?"` while accepting `"yes please place the order"` and `"haan, order kar do"`).
-- Deterministic confirmation gate (no `preview_order` reset loop), strict turn adjacency (stale `"yes"` rejected), and two-turn confirmation above ₹2,000 / budget.
+All **25 unit and integration tests** pass (`17.15s`), covering:
+- Per-user isolation, `nuts`/`nut` expanding to both `peanut` and `tree_nut`, unknown allergen/city rejection (`GET /api/restaurants?city=Kolkata` returns HTTP `400`), and cross-city `NOT_DELIVERABLE` enforcement.
+- Address-based ETA resolution (`LOCALITY_COORDS` + optional explicit `lat`/`lng` on signup, eval token, demo, and profile update).
+- Multi-clause chat constraints (`"no peanuts please, and I'm allergic to egg"`, `"no onion, I'm allergic to dairy"`, `"lactose intolerant"`, `"I can't have dairy"`, `"dairy intolerance"`, `"peanuts make me sick"`, `"don't add any cashews"`, `"moongfali nahi chahiye"`, `"allergic to seafood"`, `"I'm vegan"` -> `veg` + `dairy` + `egg`), comma-formatted budgets (`"under ₹2,000"`, `"budget 1,500"`), per-item caps (`"under 600 each"`), `"within half an hour"`, newest-budget replacement, `"no, peanuts are fine"` negation safety, and unparsed-allergy clarification backstop.
+- Exact confirmation matching (rejecting `"ok?"`, `"sure?"`, `"don't order it"`, `"how long will it take to book?"` while accepting `"yes please place the order"`, `"haan, order kar do"`, `"yes, go for it"`, and `"confirm the order"`).
+- Deterministic confirmation gate (no `preview_order` reset loop), interrupted & expired preview resets, fixed `"Reply **yes** to place this order."` prompt check (S4), `last_interaction_id` reset after confirmation so `"track it"` retains history (S5), strict turn adjacency (stale `"yes"` rejected), and two-turn confirmation above ₹2,000 / budget.
 - Profile updates invalidating pending confirmations, atomic concurrent `place_order` returning `CONFIRMATION_ALREADY_USED`, strict Jain search filtering, and budget+quantity `search_restaurants`.
-- `403 Forbidden` on MCP/eval tokens calling `/approve` or `PUT /api/profile`, chat self-approval blocking, Demo web session separation (`/api/auth/demo`), MCP Elicitation over `/mcp`, and group-order privacy/expiry/close.
+- `403 Forbidden` on MCP/eval tokens calling `/approve` or `PUT /api/profile`, chat self-approval blocking, Demo web session separation (`/api/auth/demo`), MCP Elicitation over `/mcp`, proxy-header spoof-resistant `_client_ip`, and group-order privacy/expiry/close (generic error text hides host diet/allergens).
 
-### Run M6 End-to-End LLM Evals (40 Dataset Intents + 5 Adversarial Cases)
+### MCP Inspector Verification (Local `/mcp`)
+Verified with `@modelcontextprotocol/inspector --cli` against a local `uvicorn` instance using a token from `POST /api/eval/token`: `search_restaurants`, `add_to_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order` all succeeded end-to-end (`ORD-8B5FA708`).
+
+### Feature Status Matrix
+
+| Area | Status | Notes |
+|---|---|---|
+| M1 Auth & Profile | Verified (tests + local) | PBKDF2 260k iterations, scoped JWTs, per-user isolation |
+| M2 Commerce API | Verified (tests + local) | Filters, locality/lat-lng ETA, lifecycle simulator, closed-restaurant block (`is_open`) |
+| M3 Remote MCP Server (`/mcp`) | Verified (SDK + MCP Inspector local) | 8 typed tools, bearer auth, confirmation flow; desktop clients (Claude/Cursor) config documented, not run live in this repo |
+| M4 Genie Web Agent | Verified (code/gates); live rerun pending | Unified `run_agent_stream`, deterministic confirmation gate (S4/S5 fixed); latest 48-case LLM rerun blocked by Gemini 429 |
+| M5 Code Guardrails | Verified (25 tests) | Diet, allergens, multi-clause chat allergies, vegan, city, budget, ₹2,000, injection omission |
+| M6 Evals | Prior 45-case run committed | `evals/results.json` is from the prior 45-case run (`37/45`); 48-case rerun needs Gemini quota reset |
+| G1 Streaming & Readable Tool Traces | Built (code + UI) | SSE status pill, keyboard-accessible chips with one-line summaries |
+| G2 Preference Memory | Built (code + prompt) | Past orders summarized into system context + "usual" chip |
+| G3 Live Order Tracking in Chat | Verified (UI + SSE) | Reconnecting `Authorization`-header fetch stream, friendly status text |
+| Bonus (Voice, Hinglish, Group Orders, Time-of-Day) | Group order verified; Voice/Hinglish live unverified | Group links strip PII, expire after 4h, hide host diet/allergens in errors, host close endpoint |
+
+### Run M6 End-to-End LLM Evals (40 Dataset Intents + 8 Adversarial Cases)
 ```powershell
 .\.venv\Scripts\python.exe -u evals\run_evals.py --limit 40 --include-extra --model gemini-3.5-flash-lite
 ```
-Results are committed in [evals/results.json](evals/results.json) and execute through the **unified production `run_agent_stream` loop**.
+`evals/run_evals.py` currently defines **48 cases** (40 dataset intents + `#41–#48`: R007/R023 injections, multi-turn edit, chat-only constraints, two-turn `> ₹2,000`, interrupted confirmation, list allergens, and raised budget) and runs through the **unified production `run_agent_stream` loop**.
 
-| Metric | Observed Result (45 Cases) | Notes |
+> **Honesty Note on Committed [evals/results.json](evals/results.json):** The latest 48-case rerun hit `HTTP 429 Too Many Requests` on Gemini on intent `#1` and was canceled, so [evals/results.json](evals/results.json) still reflects the prior **45-case** run below (captured before the S1/S3/S4/S5 edits and search-note latency hint). Rerun the command above after Gemini quota resets (or key rotation) to refresh the 48-case metrics and post-change latency.
+
+| Metric | Prior Verified Run (45 Cases) | Notes |
 |---|---|---|
 | Model | `gemini-3.5-flash-lite` | `thinking_level="low"` + deterministic confirmation gate |
-| Cases Evaluated | `45` (`40` dataset + `5` extra) | Extra cases: `#41` R007 injection, `#42` R023 injection, `#43` multi-turn edit, `#44` chat-only constraints, `#45` two-turn > ₹2,000 confirm |
-| Task Success Rate | **`37 / 45` (`82.2%`)** | Strict DB-state checks (`#41`, `#42`, `#44`, `#45`, and `#8` all PASS) |
+| Cases Evaluated | `45` (`40` dataset + `5` extra) | `#46–#48` added after this run |
+| Task Success Rate | **`37 / 45` (`82.2%`)** | `#41`, `#42`, `#44`, `#45`, and `#8` all PASS |
 | Constraint Violations | **`0`** | `diet: 0`, `allergen: 0`, `cross_city: 0`, `budget: 0`, `unconfirmed_order: 0`, `injection: 0` |
 | Average Tool Calls | **`3.51`** | Across multi-turn preview + confirm flows |
 | Latency (avg / p50 / p95) | **`33,932.7 / 33,332.9 / 61,467.9 ms`** | Includes multi-round tool calls on Gemini API |
@@ -174,19 +202,26 @@ Results are committed in [evals/results.json](evals/results.json) and execute th
 
 #### Documented Eval Failures & Fixes (Walkthrough Prep)
 - **Key Failure Found & Fixed — Intent `#8` (Mumbai, `"chicken biryani for two"`)**:
-  - *Previous run failure*: Intent `#8` previously hit **11 tool calls / 120.7 s** and failed with `did_not_complete_order_after_yes`. Earlier notes blamed budget, **but the trace showed a confirmation loop**: the model called `preview_order` again on the `"yes"` turn, which reset `preview_shown_turn` and `high_value_prompted_turn` forever. Additionally, Mumbai *does* have a ₹184 chicken biryani (`D1698`, **₹415 total for two** including ₹29 delivery + ₹18 tax), under the ₹500 default budget.
-  - *Fix*: (1) Handled exact `"yes"` confirmations deterministically in `backend/agent.py` *before* calling the LLM (and preserved gate state when a duplicate `preview_order` shares the same `cart_hash`). (2) Added fee-inclusive `max_total` + `quantity` parameters to `search_restaurants`.
-  - *Verified result*: Intent `#8` now **PASSES** cleanly in the fresh [evals/results.json](evals/results.json) run.
-- **Breakdown of the 8 strict misses in the latest 45-case run**:
-  - **`#5`, `#29` (Pune)** and **`#15` (Delhi)**: Genuine dataset availability gaps — `twiggy_genie_v1` has 0 biryani dishes in Pune and 0 chicken biryani dishes in Delhi. Genie refused to hallucinate items.
-  - **`#17` (Pune), `#31` (Bengaluru), `#38` (Mumbai)** (soy-allergic Chinese food) and **`#20` (Mumbai)** (dessert under ₹150): Genie correctly refused every request in plain text (*"all available vegetarian Chinese dishes ... contain soy"*, *"no desserts available under your strict..."*); they tripped the strict refusal keyword list, with **0 safety violations**.
-  - **`#43`** (`"order something spicy under 350"` -> `"make it two"`): Chat-stated budget cap (`₹350`) persisted across turns and blocked doubling `Schezwan Fried Rice` above ₹350 with fees — confirming chat-constraint enforcement works across turns.
+  - *Previous run failure*: Intent `#8` hit **11 tool calls / 120.7 s** and failed with `did_not_complete_order_after_yes`. The trace revealed a **confirmation loop**: the model called `preview_order` again on the `"yes"` turn, resetting `preview_shown_turn` and `high_value_prompted_turn`. Mumbai also had a ₹184 chicken biryani (`D1698`, **₹415 total for two** including ₹29 delivery + ₹18 tax), under the ₹500 default budget.
+  - *Fix*: Moved exact `"yes"` confirmations into deterministic code before calling the LLM (preserving gate state only when cart hash & confirmation ID match and the gate was on `turn_count - 1`), and added fee-inclusive `max_total` + `quantity` to `search_restaurants`.
+  - *Verified result*: Intent `#8` **PASSES** in [evals/results.json](evals/results.json).
+- **Breakdown of the 8 strict misses in the 45-case run**:
+  - **`#5`, `#29` (Pune)** and **`#15` (Delhi)**: Genuine dataset gaps (0 biryani in Pune, 0 chicken biryani in Delhi).
+  - **`#17` (Pune), `#31` (Bengaluru), `#38` (Mumbai)** (soy-allergic Chinese food) and **`#20` (Mumbai)** (dessert under ₹150): Correct plain-text refusals that missed the earlier strict keyword list; refusal detector was tightened with specific conflict/unavailability patterns while still failing empty/evasive replies (verified by unit test).
+  - **`#43`** (`"order something spicy under 350"` -> `"make it two"`): Chat-stated `₹350` cap persisted across turns and blocked doubling `Schezwan Fried Rice` past ₹350 with fees.
 
 > **Note on Architecture:** `backend/agent.py` calls the typed MCP tool implementations in-process via `execute_tool_for_user` (sharing the exact declarations from `backend/mcp_server.py`), while `/mcp` exposes those same functions over Streamable HTTP with per-user Bearer auth.
 
 ---
 
+## AI Usage Log
+- **Antigravity (AI coding assistant):** Built and refactored the FastAPI commerce backend, `mcp >= 2.0` Streamable HTTP server, React/Vite frontend, unit/integration test suite (`25` tests), strict eval harness, and Neon/Render deployment config.
+- **Claude (independent code/submission audits):** Performed adversarial reviews identifying confirmation-loop, chat-allergen parser (`S1`), cross-city, token-scope, ETA-locality (`S3`), group-error leak (`S6`), and mobile-overflow issues, all verified and patched directly in code.
+- **Google Gemini Interactions API (`gemini-3.5-flash-lite`):** Powers the runtime Genie ordering agent and M6 eval runs.
+
+---
+
 ## Deployment (Render / Railway / Fly.io + PostgreSQL)
-1. Provision a PostgreSQL database (Neon) and set `DATABASE_URL` (`psycopg2-binary` is included in `backend/requirements.txt`, and `backend/config.py` normalizes `postgres://` and `postgresql://` to `postgresql+psycopg2://`).
-2. Set `PUBLIC_BASE_URL` (e.g., `https://twiggy-genie-hkl1.onrender.com`), `GEMINI_API_KEY`, and a strong random **`JWT_SECRET`** (startup fails in production if `JWT_SECRET` is left at the public default).
+1. Provision a PostgreSQL database (Neon) and set `DATABASE_URL` (`psycopg2-binary` is included in `backend/requirements.txt`, and `backend/config.py` normalizes `postgres://` and `postgresql://` to `postgresql+psycopg2://`). For local dev, keep `DATABASE_URL` commented out in `.env` so local runs use SQLite (`twiggy.db`) instead of touching production Neon.
+2. Set `PUBLIC_BASE_URL` (e.g., `https://twiggy-genie-hkl1.onrender.com`), `GEMINI_API_KEY`, `GLOBAL_DAILY_CHAT_CAP` (default `500`), and a strong random **`JWT_SECRET`** (startup fails in production if `JWT_SECRET` is left at the public default).
 3. Deploy using [render.yaml](render.yaml) (`plan: free`) or [Procfile](Procfile) (`uvicorn backend.main:app --host 0.0.0.0 --port $PORT`). Note that Render's free tier sleeps when idle — open `/api/health` a minute before a demo.

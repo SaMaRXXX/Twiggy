@@ -14,7 +14,7 @@ from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.config import CITY_CENTROIDS, JWT_SECRET, TOKEN_TTL_HOURS
+from backend.config import CITY_CENTROIDS, JWT_SECRET, TOKEN_TTL_HOURS, resolve_address_coords
 from backend.db import get_db
 from backend.guardrails import normalize_allergens, normalize_city, normalize_diet
 from backend.models import User
@@ -156,13 +156,17 @@ def create_user_record(
     name: str = "Twiggy User",
     city: str = "Bengaluru",
     address: str | None = None,
+    lat: float | None = None,
+    lng: float | None = None,
     diet: str = "veg",
     allergens: list[str] | None = None,
     default_budget: int = 500,
     is_eval: bool = False,
 ) -> tuple[User, str]:
     norm_city = normalize_city(city)
-    lat, lng, default_addr = CITY_CENTROIDS.get(norm_city, CITY_CENTROIDS["Bengaluru"])
+    _, _, default_addr = CITY_CENTROIDS.get(norm_city, CITY_CENTROIDS["Bengaluru"])
+    final_addr = (address or default_addr).strip()
+    resolved_lat, resolved_lng = resolve_address_coords(norm_city, final_addr, lat=lat, lng=lng)
     norm_diet = normalize_diet(diet)
     norm_allergens = normalize_allergens(allergens)
 
@@ -175,10 +179,10 @@ def create_user_record(
         email=email.lower().strip(),
         name=name.strip() or "Twiggy User",
         password_hash=hash_password(password),
-        address=(address or default_addr).strip(),
+        address=final_addr,
         city=norm_city,
-        lat=lat,
-        lng=lng,
+        lat=resolved_lat,
+        lng=resolved_lng,
         diet=norm_diet,
         allergens=norm_allergens,
         default_budget=max(50, int(default_budget or 500)),
@@ -210,6 +214,8 @@ def create_demo_web_user(db: Session, profile: dict[str, Any]) -> tuple[User, st
     if budget is None:
         budget = 500
     address = profile.get("address")
+    lat = profile.get("lat")
+    lng = profile.get("lng")
 
     return create_user_record(
         db,
@@ -218,6 +224,8 @@ def create_demo_web_user(db: Session, profile: dict[str, Any]) -> tuple[User, st
         name=f"Demo User {unique_id[:6]}",
         city=city,
         address=address,
+        lat=lat,
+        lng=lng,
         diet=diet,
         allergens=allergens,
         default_budget=int(budget),
@@ -235,6 +243,8 @@ def create_eval_user(db: Session, profile: dict[str, Any]) -> tuple[User, str]:
     if budget is None:
         budget = 500
     address = profile.get("address")
+    lat = profile.get("lat")
+    lng = profile.get("lng")
 
     return create_user_record(
         db,
@@ -243,6 +253,8 @@ def create_eval_user(db: Session, profile: dict[str, Any]) -> tuple[User, str]:
         name=f"Eval User {unique_id[:6]}",
         city=city,
         address=address,
+        lat=lat,
+        lng=lng,
         diet=diet,
         allergens=allergens,
         default_budget=int(budget),

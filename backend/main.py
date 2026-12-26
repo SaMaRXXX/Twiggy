@@ -38,7 +38,14 @@ from backend.auth import (
     verify_password,
 )
 from backend.commerce import CommerceError
-from backend.config import DEFAULT_JWT_SECRET, GROUP_LINK_TTL_HOURS, GROUP_MAX_TOTAL_ITEMS, IS_PRODUCTION, JWT_SECRET
+from backend.config import (
+    DEFAULT_JWT_SECRET,
+    GLOBAL_DAILY_CHAT_CAP,
+    GROUP_LINK_TTL_HOURS,
+    GROUP_MAX_TOTAL_ITEMS,
+    IS_PRODUCTION,
+    JWT_SECRET,
+)
 from backend.db import get_db, session_scope
 from backend.mcp_server import create_mcp_http_app, mcp_server
 from backend.models import ChatSession, GroupCartSession, User
@@ -185,6 +192,8 @@ def signup(payload: SignupRequest, request: Request, db: Session = Depends(get_d
             name=payload.name,
             city=payload.city,
             address=payload.address,
+            lat=payload.lat,
+            lng=payload.lng,
             diet=payload.diet,
             allergens=payload.allergens,
             default_budget=payload.default_budget,
@@ -265,6 +274,8 @@ def put_profile(
             name=payload.name,
             address=payload.address,
             city=payload.city,
+            lat=payload.lat,
+            lng=payload.lng,
             diet=payload.diet,
             allergens=payload.allergens,
             default_budget=payload.default_budget,
@@ -295,21 +306,24 @@ def list_restaurants(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    return commerce.search_restaurants(
-        db,
-        user,
-        city=city,
-        cuisine=cuisine,
-        query=q,
-        veg_only=veg_only,
-        jain_only=jain_only,
-        max_price=max_price,
-        min_rating=min_rating,
-        max_eta_minutes=max_eta_minutes,
-        min_spice_level=min_spice_level,
-        only_open=only_open,
-        limit=limit,
-    )
+    try:
+        return commerce.search_restaurants(
+            db,
+            user,
+            city=city,
+            cuisine=cuisine,
+            query=q,
+            veg_only=veg_only,
+            jain_only=jain_only,
+            max_price=max_price,
+            min_rating=min_rating,
+            max_eta_minutes=max_eta_minutes,
+            min_spice_level=min_spice_level,
+            only_open=only_open,
+            limit=limit,
+        )
+    except CommerceError as exc:
+        raise _handle_commerce_error(exc) from exc
 
 
 @api_app.get("/api/restaurants/{restaurant_id}/menu")
@@ -506,6 +520,7 @@ class ChatBody(BaseModel):
 
 @api_app.post("/api/chat")
 async def chat_stream(body: ChatBody, request: Request, user: User = Depends(get_current_user)):
+    _rate_limiter.check("chat:global_daily", limit=GLOBAL_DAILY_CHAT_CAP, window_seconds=86400)
     _rate_limiter.check(f"chat:{user.id}", limit=60)
     raw_token = extract_bearer_token(request)
     payload = decode_token_payload(raw_token)
@@ -671,6 +686,12 @@ def add_group_cart_item(
         )
         return {"ok": True, "cart": _strip_group_cart_private_fields(cart)}
     except CommerceError as exc:
+        # S6: never leak the host's diet or allergen profile in public group-order errors
+        if exc.code in ("DIET_VIOLATION", "ALLERGEN_VIOLATION", "SAFETY_GUARDRAIL_BLOCKED"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"ok": False, "error_code": "GROUP_ITEM_NOT_ALLOWED", "error": "This dish is not allowed in this group order."},
+            ) from exc
         raise _handle_commerce_error(exc) from exc
 
 

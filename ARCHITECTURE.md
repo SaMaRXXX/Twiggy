@@ -67,5 +67,19 @@ Prompt instructions alone are vulnerable to indirect prompt injections inside me
 ## 5. Non-Blocking Streaming, Group Privacy & Lifecycle Simulator
 
 - **Async Gemini Client (`client.aio`)**: `run_agent_stream` awaits `client.aio.interactions.create(..., stream=True)` so long LLM streams never block other users or `/mcp` requests.
-- **Group Order Privacy & Safety**: `GET /api/group-cart/{code}` and `POST /api/group-cart/{code}/items` strip `delivery_address` from responses, validate `friend_name` via `sanitize_friend_name` against injections, enforce the host's diet/allergens, and allow the host to remove friend-added items cleanly via `mode="remove"`.
-- **Deterministic Order Lifecycle Simulator**: Order timestamps (`placed_at`) advance deterministically through `PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED` every `ORDER_STAGE_SECONDS` and stream live over SSE (`/api/orders/{id}/stream`).
+- **Group Order Privacy & Safety**: `GET /api/group-cart/{code}` omits host name, diet, allergens, address, and budget, expires after 4 hours, supports host close (`POST/DELETE /api/group-cart/{code}/close`), caps total items at 20, validates `friend_name` via `sanitize_friend_name`, and returns a generic `"This dish is not allowed in this group order."` error on diet/allergen blocks so anonymous guests cannot infer host health data.
+- **Deterministic Order Lifecycle Simulator**: Order timestamps (`placed_at`) advance deterministically through `PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED` every `ORDER_STAGE_SECONDS` and stream live over SSE (`/api/orders/{id}/stream`) via `Authorization`-header fetch with reconnect.
+- **Rate Limiting & Spoof-Resistant IP**: `_client_ip` ignores forwarding headers locally; behind Render/Cloudflare (`IS_PRODUCTION`), it prefers `CF-Connecting-IP` / `True-Client-IP` and falls back to the rightmost global `X-Forwarded-For` entry. A global daily chat cap (`GLOBAL_DAILY_CHAT_CAP`, default `500`) bounds LLM spend across throwaway demo accounts.
+
+---
+
+## 6. Key Design Trade-offs
+
+| Decision | Choice Made | Trade-off |
+|---|---|---|
+| Agent -> MCP tool dispatch | In-process `execute_tool_for_user` sharing typed MCP declarations | Eliminates redundant HTTP overhead while keeping one commerce/guardrail core; does not exercise Streamable HTTP inside the web chat path (tested separately via MCP SDK & MCP Inspector). |
+| Over-budget / >₹2,000 over plain MCP | Require MCP Elicitation (`ctx.elicit`) or logged-in web approval (`/?approve=<id>`) | Prevents MCP/eval token self-approval (`403` on `/approve`, `PUT /api/profile`, and chat approval); plain MCP clients without elicitation intentionally cannot complete over-budget / >₹2,000 orders alone. |
+| Address-based ETA | `LOCALITY_COORDS` lookup (6 cities) + optional explicit `lat`/`lng` | Zero external geocoding latency or API key dependency; unknown street names without a recognized locality fall back to the city centroid unless coordinates are passed. |
+| Open/closed check | Dataset `is_open` boolean (`open_hours` text is informational) | Deterministic behavior matching the brief's seeded closed restaurants; does not depend on wall-clock timezone. |
+| Confirmation gate | Deterministic code handler + fixed prompt suffix + `last_interaction_id` reset | Prevents `preview_order` reset loops, stale `"yes"` errors, and lost post-order context while cutting LLM latency on `"yes"` turns. |
+| Rate limiter | In-memory sliding-window limiter + global daily cap | Zero Redis dependency for free-tier Render deployment; resets on server restart and is single-instance scoped. |

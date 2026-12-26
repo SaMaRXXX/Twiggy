@@ -25,6 +25,7 @@ from backend.config import (
 )
 from backend.guardrails import (
     extract_chat_constraints,
+    has_unparsed_allergy_mention,
     is_dish_allowed_for_diet,
     is_dish_safe_for_allergens,
     is_exact_short_confirmation,
@@ -47,6 +48,8 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 MAX_TOOL_ROUNDS = 10
+CONFIRM_PROMPT_LINE = "Reply **yes** to place this order."
+SECOND_CONFIRM_PROMPT_LINE = "Please reply **yes** once more to explicitly confirm placing this order."
 
 
 def _ist_time_context() -> str:
@@ -443,6 +446,8 @@ def _execute_guarded_tool(
         session.pending_cart_hash = None
         session.pending_total = None
         session.high_value_prompted_turn = None
+        # S5: clear previous_interaction_id so follow-up turns ("track it") replay full history with the placed order
+        session.last_interaction_id = None
         db.commit()
 
     blocked = not bool(result.get("ok", True))
@@ -528,6 +533,22 @@ def _tool_status_label(tool_name: str) -> str:
     return labels.get(tool_name, f"Running {tool_name}...")
 
 
+def _last_assistant_asked_to_confirm(session: ChatSession) -> bool:
+    """S4: only accept 'yes' when the immediately preceding assistant message actually asked to confirm the order."""
+    msgs = session.messages_json or []
+    last_assistant = next((m for m in reversed(msgs) if m.get("role") == "assistant"), None)
+    if not last_assistant:
+        return False
+    txt = str(last_assistant.get("content") or "").strip()
+    return (
+        txt.endswith(CONFIRM_PROMPT_LINE)
+        or txt.endswith(SECOND_CONFIRM_PROMPT_LINE)
+        or "reply yes to place this order" in txt.lower()
+        or "reply **yes** to place this order" in txt.lower()
+        or "reply **yes** once more" in txt.lower()
+    )
+
+
 def _try_deterministic_confirmation(
     db: Session,
     user: User,
@@ -536,13 +557,17 @@ def _try_deterministic_confirmation(
     *,
     allow_human_approval: bool,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]] | None:
-    """Handle exact 'yes' confirmations deterministically in code BEFORE calling the LLM (fixes P0-1 loop & latency)."""
+    """Handle exact 'yes' confirmations deterministically in code BEFORE calling the LLM (fixes P0-1, S4, S5)."""
     if not is_exact_short_confirmation(message) or not session.pending_confirmation_id:
         return None
 
     is_second_yes = session.high_value_prompted_turn == session.turn_count - 1
     is_first_yes = session.preview_shown_turn == session.turn_count - 1
     if not (is_first_yes or is_second_yes):
+        return None
+
+    # S4: verify the previous assistant reply actually asked to confirm placing the order (not "Add a dessert too?")
+    if not _last_assistant_asked_to_confirm(session):
         return None
 
     conf = db.get(OrderConfirmation, session.pending_confirmation_id)
@@ -608,6 +633,8 @@ def _try_deterministic_confirmation(
 
         if not is_second_yes:
             session.high_value_prompted_turn = session.turn_count
+            # S5: clear interaction id so next turn replays full history including this warning
+            session.last_interaction_id = None
             db.commit()
             blocked_res = {
                 "ok": False,
@@ -624,7 +651,7 @@ def _try_deterministic_confirmation(
             return (
                 f"Second confirmation required: your order from **{rest_name}** totals **₹{conf.total}** ({reason_str}), "
                 f"delivering to **{user.address}** in ~**{conf.eta_minutes} mins**. "
-                "Please reply **yes** once more to explicitly confirm placing this order.",
+                f"{SECOND_CONFIRM_PROMPT_LINE}",
                 [trace],
                 [],
             )
@@ -660,6 +687,8 @@ def _try_deterministic_confirmation(
         session.pending_cart_hash = None
         session.pending_total = None
         session.high_value_prompted_turn = None
+        # S5: clear previous_interaction_id so follow-up turns ("track it") replay full history with the placed order
+        session.last_interaction_id = None
         db.commit()
         order = res["order"]
         extra_events = [
@@ -693,8 +722,9 @@ async def run_agent_stream(
     session.messages_json = history
     db.commit()
 
-    # Extract and persist any constraints stated in chat (P0-4)
-    _update_session_constraints(db, session, message)
+    # Extract and persist any constraints stated in chat (P0-4 / S1)
+    parsed_constraints = _update_session_constraints(db, session, message)
+    allergy_clarification_needed = has_unparsed_allergy_mention(message, parsed_constraints)
 
     yield {"event": "session", "data": {"session_id": session.id}}
 
@@ -759,6 +789,12 @@ async def run_agent_stream(
     gen_config = {"thinking_level": _get_thinking_level()}
     tools = get_mcp_declarations_for_llm()
     system_instruction = _build_system_instruction(db, user, session)
+    if allergy_clarification_needed:
+        system_instruction += (
+            "\n\nALLERGY CLARIFICATION REQUIRED: The user mentioned an allergy/intolerance that could not be mapped "
+            "automatically. Ask them which supported allergen(s) (dairy, egg, gluten, peanut, shellfish, soy, tree_nut) "
+            "to avoid BEFORE calling add_to_cart."
+        )
 
     next_input: Any = message if session.last_interaction_id else _format_history_fallback(history[:-1], message)
     previous_id = session.last_interaction_id
@@ -893,14 +929,27 @@ async def run_agent_stream(
                 for call in parsed_calls:
                     yield {"event": "status", "data": {"text": _tool_status_label(call["name"])}}
                     t0 = time.perf_counter()
-                    res, blocked = _execute_guarded_tool(
-                        db,
-                        user,
-                        session,
-                        call["name"],
-                        call["arguments"],
-                        allow_human_approval=allow_human_approval,
-                    )
+                    if allergy_clarification_needed and call["name"] == "add_to_cart":
+                        res, blocked = (
+                            {
+                                "ok": False,
+                                "error_code": "ALLERGY_CLARIFICATION_REQUIRED",
+                                "error": (
+                                    "GUARDRAIL_BLOCKED: User mentioned an allergy/intolerance that was not automatically mapped. "
+                                    "Ask the user to clarify which allergen(s) to avoid before adding food."
+                                ),
+                            },
+                            True,
+                        )
+                    else:
+                        res, blocked = _execute_guarded_tool(
+                            db,
+                            user,
+                            session,
+                            call["name"],
+                            call["arguments"],
+                            allow_human_approval=allow_human_approval,
+                        )
                     dur_ms = round((time.perf_counter() - t0) * 1000, 1)
                     tool_time_ms += dur_ms
 
@@ -954,6 +1003,14 @@ async def run_agent_stream(
             if hit_round_limit or not full_reply_parts:
                 yield {"event": "delta", "data": {"text": final_reply}}
 
+        # S4: append fixed confirmation prompt line whenever preview_order ran and wasn't immediately ordered
+        previewed_this_turn = any(t["tool"] == "preview_order" and not t["blocked"] for t in tool_traces)
+        placed_this_turn = any(t["tool"] == "place_order" and not t["blocked"] for t in tool_traces)
+        if previewed_this_turn and not placed_this_turn and CONFIRM_PROMPT_LINE not in final_reply:
+            suffix = f"\n\n{CONFIRM_PROMPT_LINE}"
+            final_reply += suffix
+            yield {"event": "delta", "data": {"text": suffix}}
+
         latency_ms = round((time.perf_counter() - t_start) * 1000, 1)
         billable_output_tokens = total_output_tokens + total_thought_tokens
         est_cost_usd = _compute_cost_usd(active_model, total_input_tokens, billable_output_tokens)
@@ -994,7 +1051,7 @@ async def run_agent_stream(
         logger.exception("Genie streaming error")
         friendly = (
             "Sorry, Genie ran into a temporary issue contacting the AI service. "
-            "Your cart is unchanged — please try sending your message again."
+            "Check your cart panel before retrying."
         )
         yield {"event": "error", "data": {"error": friendly}}
 

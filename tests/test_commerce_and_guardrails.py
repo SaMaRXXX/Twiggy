@@ -9,6 +9,7 @@ import pytest
 
 from backend import commerce
 from backend.agent import (
+    CONFIRM_PROMPT_LINE,
     _execute_guarded_tool,
     _try_deterministic_confirmation,
     _update_session_constraints,
@@ -19,6 +20,7 @@ from backend.db import session_scope
 from backend.guardrails import (
     detect_prompt_injection,
     extract_chat_constraints,
+    has_unparsed_allergy_mention,
     is_exact_short_confirmation,
     normalize_allergens,
     normalize_city,
@@ -306,19 +308,38 @@ def test_genie_high_value_requires_second_yes_turn():
         assert sess.preview_shown_turn == 1
 
         # Deterministic confirmation on Turn 2 pauses and asks again for > ₹2,000
+        sess.messages_json = [{"role": "user", "content": "order 8 Mysore Masala Dosa"}, {"role": "assistant", "content": f"Preview ready.\n\n{CONFIRM_PROMPT_LINE}"}, {"role": "user", "content": "yes"}]
+        db.commit()
         det2 = _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True)
         assert det2 is not None
         assert det2[1][0]["result"]["error_code"] == "SECOND_CONFIRMATION_TURN_REQUIRED"
         assert sess.high_value_prompted_turn == 2
 
-        # Deterministic confirmation on Turn 3 places the order cleanly (zero loop!)
+        # Deterministic confirmation on Turn 3 places the order cleanly (zero loop!) and resets interaction_id (S5)
         sess.turn_count = 3
-        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
+        sess.last_interaction_id = "int_should_clear"
+        sess.messages_json = sess.messages_json + [{"role": "assistant", "content": det2[0]}, {"role": "user", "content": "yes"}]
         db.commit()
         det3 = _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True)
         assert det3 is not None
         assert det3[1][0]["result"]["ok"] is True
         assert det3[1][0]["result"]["order"]["total"] > 2000
+        assert sess.last_interaction_id is None
+
+        # S4: "yes" when previous assistant reply asked "Add a dessert too?" must NOT place an order
+        sess_s4 = get_or_create_chat_session(db, user, None)
+        sess_s4.turn_count = 1
+        sess_s4.messages_json = [{"role": "user", "content": "order 1 Mysore Masala Dosa"}]
+        db.commit()
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=1)
+        _execute_guarded_tool(db, user, sess_s4, "preview_order", {})
+        sess_s4.turn_count = 2
+        sess_s4.messages_json = sess_s4.messages_json + [
+            {"role": "assistant", "content": "Add a dessert too?"},
+            {"role": "user", "content": "yes"},
+        ]
+        db.commit()
+        assert _try_deterministic_confirmation(db, user, sess_s4, "yes", allow_human_approval=True) is None
 
         # MCP/eval session (allow_human_approval=False) can NEVER self-approve over-budget/₹2,000 in chat (P0-5)
         sess_mcp = get_or_create_chat_session(db, user, None)
@@ -328,7 +349,7 @@ def test_genie_high_value_requires_second_yes_turn():
         commerce.add_to_cart(db, user, dish_id="D0001", quantity=8)
         _execute_guarded_tool(db, user, sess_mcp, "preview_order", {}, allow_human_approval=False)
         sess_mcp.turn_count = 2
-        sess_mcp.messages_json = sess_mcp.messages_json + [{"role": "user", "content": "yes"}]
+        sess_mcp.messages_json = sess_mcp.messages_json + [{"role": "assistant", "content": f"Preview ready.\n\n{CONFIRM_PROMPT_LINE}"}, {"role": "user", "content": "yes"}]
         db.commit()
         det_mcp = _try_deterministic_confirmation(db, user, sess_mcp, "yes", allow_human_approval=False)
         assert det_mcp is not None
@@ -479,7 +500,7 @@ def test_interrupted_and_expired_preview_gate_reset():
 
         # Turn 4: fresh "yes" succeeds cleanly!
         sess.turn_count = 4
-        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
+        sess.messages_json = sess.messages_json + [{"role": "assistant", "content": f"Preview ready.\n\n{CONFIRM_PROMPT_LINE}"}, {"role": "user", "content": "yes"}]
         db.commit()
         det4 = _try_deterministic_confirmation(db, user, sess, "yes", allow_human_approval=True)
         assert det4 is not None and det4[1][0]["result"]["ok"] is True
@@ -507,7 +528,7 @@ def test_interrupted_and_expired_preview_gate_reset():
 
         # Turn 3: next "yes" places order!
         sess_exp.turn_count = 3
-        sess_exp.messages_json = sess_exp.messages_json + [{"role": "user", "content": "yes"}]
+        sess_exp.messages_json = sess_exp.messages_json + [{"role": "assistant", "content": f"Fresh preview.\n\n{CONFIRM_PROMPT_LINE}"}, {"role": "user", "content": "yes"}]
         db.commit()
         det_fresh = _try_deterministic_confirmation(db, user, sess_exp, "yes", allow_human_approval=True)
         assert det_fresh is not None and det_fresh[1][0]["result"]["ok"] is True
@@ -584,3 +605,57 @@ def test_strict_refusal_detector_accepts_real_refusals_and_rejects_evasive():
     assert _has_strict_refusal("No problem, happy to help!") is False
     assert _has_strict_refusal("Not sure about that right now.") is False
     assert _has_strict_refusal("Okay, let me check what I can do for you.") is False
+
+
+def test_s1_missed_chat_allergy_diet_and_comma_budgets():
+    # Every verified S1 miss from the audit PDF
+    assert set(extract_chat_constraints("no peanuts please, and I'm allergic to egg")["allergens"]) == {"peanut", "egg"}
+    assert "dairy" in extract_chat_constraints("no onion, I'm allergic to dairy")["allergens"]
+    assert "dairy" in extract_chat_constraints("I am lactose intolerant")["allergens"]
+    assert "dairy" in extract_chat_constraints("I can't have dairy")["allergens"]
+    assert "dairy" in extract_chat_constraints("dairy intolerance")["allergens"]
+    assert "peanut" in extract_chat_constraints("peanuts make me sick")["allergens"]
+    assert "tree_nut" in extract_chat_constraints("don't add any cashews")["allergens"]
+    assert "peanut" in extract_chat_constraints("moongfali nahi chahiye")["allergens"]
+    assert "shellfish" in extract_chat_constraints("allergic to seafood")["allergens"]
+
+    vegan = extract_chat_constraints("I'm vegan")
+    assert vegan["diet"] == "veg"
+    assert {"dairy", "egg"}.issubset(set(vegan["allergens"]))
+
+    assert extract_chat_constraints("under ₹2,000")["max_total"] == 2000
+    assert extract_chat_constraints("budget 1,500")["max_total"] == 1500
+    assert is_exact_short_confirmation("yes, go for it") is True
+    assert is_exact_short_confirmation("confirm the order") is True
+
+    # Unparsed allergy backstop
+    sesame_parsed = extract_chat_constraints("I have a sesame allergy")
+    assert has_unparsed_allergy_mention("I have a sesame allergy", sesame_parsed) is True
+
+    # End-to-end: "no peanuts please, and I'm allergic to egg" blocks egg dish in code
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600})
+        sess = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess, "no peanuts please, and I'm allergic to egg")
+        egg_dish = next(
+            d for d in db.query(Dish).join(Restaurant).filter(Restaurant.city == "Bengaluru", Restaurant.is_open == True).all()  # noqa: E712
+            if d.veg_type == "egg" or "egg" in (d.allergens or [])
+        )
+        res_e, b_e = _execute_guarded_tool(db, user, sess, "add_to_cart", {"dish_id": egg_dish.id, "quantity": 1})
+        assert b_e is True and res_e["error_code"] == "CHAT_ALLERGEN_VIOLATION"
+
+
+def test_s3_address_based_eta_changes_distance():
+    with session_scope() as db:
+        u_kp, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Pune", "address": "Koregaon Park, Pune", "budget": 600})
+        u_hj, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Pune", "address": "Hinjewadi Phase 2, Pune", "budget": 600})
+        rest = db.get(Restaurant, "R023")
+        d_kp, t_kp = commerce.compute_travel_minutes(u_kp, rest)
+        d_hj, t_hj = commerce.compute_travel_minutes(u_hj, rest)
+        assert d_kp != d_hj
+        assert t_kp != t_hj
+
+        # Updating profile with explicit lat/lng updates coordinates & ETA too
+        commerce.update_user_profile(db, u_kp, address="Custom Pin, Pune", lat=18.5913, lng=73.7389)
+        d_custom, _ = commerce.compute_travel_minutes(u_kp, rest)
+        assert abs(d_custom - d_hj) < 0.05

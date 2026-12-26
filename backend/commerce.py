@@ -20,6 +20,7 @@ from backend.config import (
     HIGH_VALUE_THRESHOLD_INR,
     ORDER_STAGE_SECONDS,
     PUBLIC_BASE_URL,
+    resolve_address_coords,
 )
 from backend.guardrails import (
     compute_cart_hash,
@@ -1082,6 +1083,8 @@ def update_user_profile(
     name: str | None = None,
     address: str | None = None,
     city: str | None = None,
+    lat: float | None = None,
+    lng: float | None = None,
     diet: str | None = None,
     allergens: list[str] | None = None,
     default_budget: int | None = None,
@@ -1090,17 +1093,21 @@ def update_user_profile(
 
     if name is not None:
         user.name = name.strip() or user.name
+    city_changed = False
     if city is not None:
         norm_city = normalize_city(city)
         if norm_city != user.city:
             user.city = norm_city
-            lat, lng, default_addr = CITY_CENTROIDS.get(norm_city, CITY_CENTROIDS["Bengaluru"])
-            user.lat = lat
-            user.lng = lng
+            city_changed = True
+            _, _, default_addr = CITY_CENTROIDS.get(norm_city, CITY_CENTROIDS["Bengaluru"])
             if address is None:
                 user.address = default_addr
     if address is not None:
         user.address = address.strip() or user.address
+    if city_changed or address is not None or lat is not None or lng is not None:
+        r_lat, r_lng = resolve_address_coords(user.city, user.address, lat=lat, lng=lng)
+        user.lat = r_lat
+        user.lng = r_lng
     if diet is not None:
         user.diet = normalize_diet(diet)
     if allergens is not None:

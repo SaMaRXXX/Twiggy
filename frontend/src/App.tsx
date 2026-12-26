@@ -358,9 +358,25 @@ export default function App() {
       (updated) => {
         setActiveOrder(updated);
         setOrders((prev) => prev.map((o) => (o.order_id === updated.order_id ? updated : o)));
+        const friendlyStatus: Record<string, string> = {
+          PLACED: "has been placed",
+          ACCEPTED: "was accepted by the restaurant",
+          PREPARING: "is being prepared",
+          OUT_FOR_DELIVERY: "is out for delivery",
+          DELIVERED: "has been delivered",
+          CANCELLED: "was cancelled",
+        };
+        const statusPhrase = friendlyStatus[updated.status] || `updated to ${updated.status.toLowerCase()}`;
+        const marker = `Order **${updated.order_id}** from **${updated.restaurant_name}** ${statusPhrase}.`;
         setMessages((prev) => {
-          const marker = `[Live Order ${updated.order_id}] Status updated: ${updated.status}`;
-          if (prev.some((m) => m.content === marker)) return prev;
+          const existingIdx = prev.findIndex(
+            (m) => m.role === "assistant" && m.content.startsWith(`Order **${updated.order_id}** from `)
+          );
+          if (existingIdx >= 0) {
+            const copy = [...prev];
+            copy[existingIdx] = { ...copy[existingIdx], content: marker };
+            return copy;
+          }
           return [...prev, { role: "assistant", content: marker }];
         });
       },
@@ -828,7 +844,7 @@ export default function App() {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 8 }}>
                     <div>
                       <div style={{ fontWeight: 700, fontSize: 14 }}>
-                        {r.name} <span style={{ fontSize: 11, color: "var(--muted)" }}>({r.id})</span>
+                        {r.name}
                       </div>
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>
                         {r.cuisine} · ★ {r.rating} · {r.distance_km} km · ~{r.estimated_eta_minutes} mins
@@ -851,7 +867,7 @@ export default function App() {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", gap: 8 }}>
                     <div>
                       <div style={{ fontWeight: 700, fontSize: 13.5 }}>
-                        {d.name} <span style={{ fontSize: 11, color: "var(--muted)" }}>({d.id})</span>
+                        {d.name}
                       </div>
                       <div style={{ fontSize: 12, color: "var(--muted)" }}>
                         ₹{d.price} · {d.veg_type.toUpperCase()}
@@ -1095,12 +1111,16 @@ export default function App() {
 
                 {!previewData ? (
                   <button className="btn primary" style={{ width: "100%", marginTop: 10 }} onClick={handlePreviewCheckout}>
-                    Preview Order & Get Confirmation ID
+                    Preview Order
                   </button>
                 ) : (
                   <div style={{ marginTop: 10, padding: 10, borderRadius: 9, border: "1px solid var(--accent)", background: "rgba(255,87,34,0.08)" }}>
-                    <div style={{ fontSize: 12, fontWeight: 700 }}>
-                      Confirmation ID ready ({previewData.confirmation_id.slice(0, 14)}...)
+                    <div style={{ fontSize: 12.5, fontWeight: 700 }}>
+                      Ready to place · ₹{previewData.total}
+                      {previewData.eta_minutes ? ` · ~${previewData.eta_minutes} mins` : ""}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                      Delivering to: {profile.address}
                     </div>
                     {previewData.warnings.map((w, idx) => (
                       <div key={idx} style={{ fontSize: 11.5, color: "var(--amber)", marginTop: 4 }}>{w}</div>
