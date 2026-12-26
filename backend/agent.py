@@ -332,82 +332,6 @@ def _check_cart_against_session_constraints(
     return None
 
 
-_NON_SPECIFIC_SEARCH_QUERIES = {
-    "", "spicy", "mild", "hot", "light", "sweet", "tasty", "healthy", "veg", "vegetarian", "jain",
-    "lunch", "dinner", "breakfast", "snack", "dessert", "food", "meal",
-}
-_CLEAR_ORDER_CLUE_RE = re.compile(
-    r"\b(?:under|below|within|₹|rs\.?|inr|min|mins|minute|minutes|half\s+an\s+hour|"
-    r"spicy|mild|light|jain|gluten|biryani|dosa|idli|curry|rice|dessert|lunch|dinner|breakfast|from)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_clear_actionable_order_request(message: str) -> bool:
-    """True when user message gives actionable criteria (not vague, question, edit-only, or status/cancel)."""
-    txt = (message or "").strip()
-    if not txt or txt.endswith("?"):
-        return False
-    low = txt.lower()
-    if re.search(r"\b(?:track|cancel|status|where\s+is\s+my\s+order|make\s+it\s+two|surprise\s+me|something\s+nice)\b", low):
-        return False
-    return bool(_CLEAR_ORDER_CLUE_RE.search(low))
-
-
-def _pick_auto_stage_dish(
-    db: Session,
-    user: User,
-    session: ChatSession,
-    message: str,
-    tool_traces: list[dict[str, Any]],
-) -> dict[str, Any] | None:
-    """Select a safe dish returned by search_restaurants in this turn for mandatory add+preview enforcement."""
-    low = (message or "").lower()
-    # Skip multi-quantity requests ("for two", "10 paneer biryanis") where auto-staging qty=1 would misrepresent intent
-    if re.search(r"\b(?:for\s+two|for\s+2|for\s+three|\d+\s+[a-z]+)\b", re.sub(r"\b\d+\s*(?:min|mins|minute|minutes|rs|inr)\b", "", re.sub(r"\b(?:under|below|within|budget)\s*\d+\b", "", low))):
-        return None
-
-    zero_specific_filter = False
-    candidates: list[dict[str, Any]] = []
-    for tr in tool_traces:
-        if tr.get("tool") != "search_restaurants" or tr.get("blocked"):
-            continue
-        res = tr.get("result") or {}
-        if not res.get("ok"):
-            continue
-        args = tr.get("arguments") or {}
-        q_val = str(args.get("query") or "").strip().lower()
-        c_val = str(args.get("cuisine") or "").strip().lower()
-        rests = res.get("restaurants") or []
-        if not rests:
-            if c_val or (q_val and q_val not in _NON_SPECIFIC_SEARCH_QUERIES):
-                zero_specific_filter = True
-            continue
-        for r in rests:
-            if not r.get("is_open", True):
-                continue
-            for d in r.get("sample_safe_dishes") or []:
-                if not d.get("safe_for_user", True):
-                    continue
-                if _check_dish_against_session_constraints(db, user, session, {"dish_id": d["id"], "quantity": 1}):
-                    continue
-                if int(d.get("estimated_total_with_fees", 0)) > int(user.default_budget):
-                    continue
-                candidates.append({**d, "_restaurant_name": r.get("name", "")})
-
-    # If a specific dish/cuisine search returned 0 open matches, don't auto-stage an unrelated fallback dish
-    if zero_specific_filter or not candidates:
-        return None
-
-    wants_spicy = "spicy" in low
-    if wants_spicy:
-        spicy_hits = [c for c in candidates if int(c.get("spice_level", 0)) >= 3]
-        if spicy_hits:
-            candidates = spicy_hits
-    candidates.sort(key=lambda d: (-int(d.get("spice_level", 0)) if wants_spicy else 0, -float(d.get("rating", 0)), int(d.get("estimated_total_with_fees", 99999))))
-    return candidates[0]
-
-
 def _build_system_instruction(db: Session, user: User, session: ChatSession) -> str:
     prefs = commerce.get_user_preferences(db, user)
     eff = _effective_constraints(user, session)
@@ -1374,54 +1298,6 @@ async def run_agent_stream(
                     hit_round_limit = True
 
         final_reply = "".join(full_reply_parts).strip()
-
-        # Item 3: Enforce add_to_cart + preview_order IN CODE when the request is clear,
-        # search_restaurants returned a safe dish, and the model stopped at prose recommendations.
-        already_staged = any(
-            t["tool"] in ("add_to_cart", "preview_order", "place_order") and not t["blocked"]
-            for t in tool_traces
-        )
-        if (
-            not already_staged
-            and not session.unresolved_allergy_pending
-            and _is_clear_actionable_order_request(message)
-        ):
-            best_dish = _pick_auto_stage_dish(db, user, session, message, tool_traces)
-            if best_dish is not None:
-                t_a = time.perf_counter()
-                add_args = {"dish_id": best_dish["id"], "quantity": 1}
-                add_res, add_blocked = _execute_guarded_tool(
-                    db, user, session, "add_to_cart", add_args, allow_human_approval=allow_human_approval
-                )
-                add_dur = round((time.perf_counter() - t_a) * 1000, 1)
-                tool_time_ms += add_dur
-                add_trace = {"tool": "add_to_cart", "arguments": add_args, "result": add_res, "duration_ms": add_dur, "blocked": add_blocked}
-                tool_traces.append(add_trace)
-                yield {"event": "tool_call", "data": add_trace}
-
-                if not add_blocked and add_res.get("ok"):
-                    yield {"event": "cart", "data": add_res}
-                    t_p = time.perf_counter()
-                    prev_res, prev_blocked = _execute_guarded_tool(
-                        db, user, session, "preview_order", {}, allow_human_approval=allow_human_approval
-                    )
-                    prev_dur = round((time.perf_counter() - t_p) * 1000, 1)
-                    tool_time_ms += prev_dur
-                    prev_trace = {"tool": "preview_order", "arguments": {}, "result": prev_res, "duration_ms": prev_dur, "blocked": prev_blocked}
-                    tool_traces.append(prev_trace)
-                    yield {"event": "tool_call", "data": prev_trace}
-
-                    if not prev_blocked and prev_res.get("ok"):
-                        yield {"event": "preview", "data": prev_res}
-                        preview_block = (
-                            f"\n\nI've added **{best_dish['name']}** from **{prev_res['restaurant']['name']}** to your cart:\n"
-                            f"- Subtotal: ₹{prev_res['subtotal']} · Delivery: ₹{prev_res['delivery_fee']} · Taxes: ₹{prev_res['taxes']}\n"
-                            f"- **Total: ₹{prev_res['total']}** · ETA: ~**{prev_res['eta_minutes']} mins**\n"
-                            f"- Delivery address: **{user.address}**"
-                        )
-                        final_reply = (final_reply + preview_block).strip()
-                        yield {"event": "delta", "data": {"text": preview_block}}
-
         if not final_reply:
             cart_state = commerce.view_cart(db, user)
             if cart_state["is_empty"]:
