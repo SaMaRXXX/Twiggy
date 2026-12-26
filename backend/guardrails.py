@@ -239,7 +239,8 @@ _ALLERGEN_KEY_GROUP = "|".join(re.escape(k) for k in _ALLERGEN_KEYS_SORTED)
 # Match every non-overlapping trigger phrase independently so a second allergy
 # in the same sentence ("no peanuts please, and I'm allergic to egg") is never skipped (S1).
 _NO_ALLERGY_RE = re.compile(
-    r"\b(?:no|(?:don'?t|do\s+not)\s+have(?:\s+any)?|zero|without(?:\s+any)?)\s+(?:food\s+)?allerg(?:y|ies)\b"
+    r"\b(?:no|(?:don'?t|do\s+not)\s+have(?:\s+any)?|zero|without(?:\s+any)?)\s+(?:(?:known|other|food)\s+)*allerg(?:y|ies)\b"
+    r"(?!\s*,?\s*(?:except|other\s+than|apart\s+from|besides)\b)"
     r"|\bnot\s+allergic\s+to\s+(?:anything|any\s+food)\b",
     re.IGNORECASE,
 )
@@ -332,6 +333,7 @@ _ALLERGY_STOPWORDS = {
     "less", "order", "ordered", "ordering", "something", "anything", "everything", "nothing", "else", "please",
     "including", "especially", "specifically", "strictly", "kind", "type", "sort", "form", "based", "related",
     "been", "having", "got", "feeling", "feel", "cause", "causes", "caused", "gives", "give", "really", "super",
+    "except", "apart", "besides", "than",
 }
 _NON_ALLERGEN_PREFERENCES = {
     "onion", "onions", "garlic", "sugar", "salt", "ice", "oil", "spice", "spices", "chilli", "chili", "pepper",

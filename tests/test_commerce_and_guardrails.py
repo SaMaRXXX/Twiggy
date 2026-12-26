@@ -844,6 +844,8 @@ def test_no_allergies_hold_order_and_extra_phrasings():
         "I don't have any food allergies",
         "I am not allergic to anything",
         "no allergies, go ahead",
+        "no known allergies",
+        "no other allergies",
         "Hold the order for a moment",
         "hold the cart",
         "hold the phone",
@@ -857,6 +859,18 @@ def test_no_allergies_hold_order_and_extra_phrasings():
     assert "dairy" in extract_chat_constraints("My stomach can't handle milk")["allergens"]
     exc_parsed = extract_chat_constraints("I have no allergies, except I'm allergic to peanuts")
     assert "peanut" in exc_parsed["allergens"]
+
+    # Exception clauses after "no allergies" MUST record the allergen and NOT block as unresolved
+    for exc_msg, expected_allergen in (
+        ("No allergies except peanuts", "peanut"),
+        ("no allergies, except peanuts", "peanut"),
+        ("no allergies other than dairy", "dairy"),
+        ("no allergies apart from egg", "egg"),
+        ("no allergies besides peanuts", "peanut"),
+    ):
+        p = extract_chat_constraints(exc_msg)
+        assert expected_allergen in p["allergens"], f"Missed {expected_allergen} in: {exc_msg} -> {p}"
+        assert has_unparsed_allergy_mention(exc_msg, p) is False, f"False unresolved flag on: {exc_msg}"
 
     with session_scope() as db:
         user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600})
