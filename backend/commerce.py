@@ -18,6 +18,7 @@ from backend.config import (
     CONFIRMATION_TTL_SECONDS,
     HIGH_VALUE_THRESHOLD_INR,
     ORDER_STAGE_SECONDS,
+    PUBLIC_BASE_URL,
 )
 from backend.guardrails import (
     compute_cart_hash,
@@ -604,8 +605,49 @@ def preview_order(db: Session, user: User) -> dict[str, Any]:
         "budget_approval_status": "PENDING_APPROVAL" if cart["exceeds_user_budget"] else "NOT_REQUIRED",
         "requires_high_value_confirm": cart["requires_high_value_confirm"],
         "high_value_approval_status": "PENDING_APPROVAL" if cart["requires_high_value_confirm"] else "NOT_REQUIRED",
-        "high_value_approval_url": f"/?approve={confirmation_id}" if needs_approval else None,
+        "high_value_approval_url": f"{PUBLIC_BASE_URL}/?approve={confirmation_id}" if needs_approval else None,
         "warnings": warnings,
+    }
+
+
+def get_confirmation_for_approval(
+    db: Session,
+    user: User,
+    *,
+    confirmation_id: str,
+) -> dict[str, Any]:
+    """Return itemized order details for the human-only browser approval page (/?approve=...)."""
+    conf = db.get(OrderConfirmation, confirmation_id.strip())
+    if not conf or conf.user_id != user.id:
+        raise CommerceError("INVALID_CONFIRMATION_ID", "Confirmation not found for your account.")
+    if conf.used:
+        raise CommerceError("CONFIRMATION_ALREADY_USED", "This confirmation has already been used.")
+    if _ensure_utc(conf.expires_at) <= datetime.now(timezone.utc):
+        raise CommerceError("CONFIRMATION_EXPIRED", "This confirmation has expired. Request a new preview_order.")
+
+    cart, current_hash = _revalidate_cart_for_checkout(db, user)
+    if current_hash != conf.cart_hash:
+        raise CommerceError("CART_CHANGED_AFTER_PREVIEW", "Cart changed after preview; run preview_order again.")
+
+    return {
+        "ok": True,
+        "confirmation_id": conf.confirmation_id,
+        "expires_at": _ensure_utc(conf.expires_at).isoformat(),
+        "restaurant": cart["restaurant"],
+        "items": cart["items"],
+        "subtotal": conf.subtotal,
+        "delivery_fee": conf.delivery_fee,
+        "taxes": conf.taxes,
+        "total": conf.total,
+        "eta_minutes": conf.eta_minutes,
+        "delivery_address": user.address,
+        "user_budget": user.default_budget,
+        "requires_high_value_confirm": conf.requires_high_value_confirm,
+        "high_value_approved": conf.high_value_approved,
+        "high_value_confirmation_id": conf.high_value_confirmation_id,
+        "exceeds_user_budget": conf.exceeds_user_budget,
+        "budget_override_approved": conf.budget_override_approved,
+        "budget_override_id": conf.budget_override_id,
     }
 
 
@@ -705,6 +747,7 @@ def place_order(
                 {
                     "total": conf.total,
                     "budget": user.default_budget,
+                    "approval_url": f"{PUBLIC_BASE_URL}/?approve={conf.confirmation_id}",
                     "approval_endpoint": f"/api/orders/confirmations/{conf.confirmation_id}/approve",
                 },
             )
@@ -724,6 +767,7 @@ def place_order(
                 {
                     "total": conf.total,
                     "threshold": HIGH_VALUE_THRESHOLD_INR,
+                    "approval_url": f"{PUBLIC_BASE_URL}/?approve={conf.confirmation_id}",
                     "approval_endpoint": f"/api/orders/confirmations/{conf.confirmation_id}/approve",
                 },
             )

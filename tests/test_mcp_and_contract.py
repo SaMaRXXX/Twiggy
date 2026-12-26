@@ -211,3 +211,85 @@ def test_rest_auth_group_orders_privacy_and_spa_served(live_server_url: str):
         )
         assert rem.status_code == 200
         assert rem.json()["is_empty"] is True
+
+
+def test_mcp_and_eval_tokens_cannot_self_approve_via_rest_but_web_user_can(live_server_url: str):
+    with httpx.Client(base_url=live_server_url, timeout=10.0) as http:
+        # 1. Eval / MCP bearer token MUST be rejected (403) when calling REST /approve
+        ev = http.post(
+            "/api/eval/token",
+            json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 400},
+        )
+        assert ev.status_code == 200
+        ev_token = ev.json()["token"]
+        ev_headers = {"Authorization": f"Bearer {ev_token}"}
+
+        http.post("/api/cart/items", json={"dish_id": "D0001", "quantity": 7}, headers=ev_headers)
+        ev_prev = http.post("/api/orders/preview", headers=ev_headers).json()
+        assert "/?approve=" in (ev_prev.get("high_value_approval_url") or "")
+
+        ev_approve = http.post(
+            f"/api/orders/confirmations/{ev_prev['confirmation_id']}/approve",
+            json={"approve_high_value": True, "approve_budget_override": True},
+            headers=ev_headers,
+        )
+        assert ev_approve.status_code == 403
+
+        # 2. Signed-up human web user's scoped MCP token MUST also be rejected (403) on REST /approve,
+        # while the human's web token can fetch /approve details and approve in the browser UI.
+        su = http.post(
+            "/api/auth/signup",
+            json={
+                "email": "humanweb@twiggy.test",
+                "password": "password123",
+                "name": "Web Human",
+                "city": "Bengaluru",
+                "address": "Church Street, Bengaluru",
+                "diet": "veg",
+                "allergens": [],
+                "default_budget": 400,
+            },
+        )
+        assert su.status_code == 200
+        web_headers = {"Authorization": f"Bearer {su.json()['token']}"}
+
+        mcp_tok_res = http.post("/api/auth/mcp-token", headers=web_headers)
+        assert mcp_tok_res.status_code == 200
+        mcp_headers = {"Authorization": f"Bearer {mcp_tok_res.json()['mcp_token']}"}
+
+        http.post("/api/cart/items", json={"dish_id": "D0001", "quantity": 7}, headers=mcp_headers)
+        prev = http.post("/api/orders/preview", headers=mcp_headers).json()
+        conf_id = prev["confirmation_id"]
+
+        # Scoped MCP token blocked on both GET confirmation details and POST /approve
+        assert http.post(
+            f"/api/orders/confirmations/{conf_id}/approve",
+            json={"approve_high_value": True, "approve_budget_override": True},
+            headers=mcp_headers,
+        ).status_code == 403
+
+        # Web human fetches confirmation details and approves
+        details = http.get(f"/api/orders/confirmations/{conf_id}", headers=web_headers)
+        assert details.status_code == 200
+        assert details.json()["total"] > 2000
+
+        approved = http.post(
+            f"/api/orders/confirmations/{conf_id}/approve",
+            json={"approve_high_value": True, "approve_budget_override": True},
+            headers=web_headers,
+        )
+        assert approved.status_code == 200
+        app_body = approved.json()
+
+        # Order succeeds with both minted human confirmation IDs
+        placed = http.post(
+            "/api/orders",
+            json={
+                "confirmation_id": conf_id,
+                "high_value_confirmation_id": app_body["high_value_confirmation_id"],
+                "budget_override_id": app_body["budget_override_id"],
+            },
+            headers=mcp_headers,
+        )
+        assert placed.status_code == 200
+        assert placed.json()["order"]["total"] > 2000

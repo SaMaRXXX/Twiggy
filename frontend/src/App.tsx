@@ -190,6 +190,7 @@ function GroupOrderGuestView({ shareCode }: { shareCode: string }) {
 
 export default function App() {
   const groupCode = useMemo(() => new URLSearchParams(window.location.search).get("group"), []);
+  const approveIdParam = useMemo(() => new URLSearchParams(window.location.search).get("approve"), []);
   if (groupCode) {
     return <GroupOrderGuestView shareCode={groupCode} />;
   }
@@ -246,7 +247,31 @@ export default function App() {
   const [speakReplies, setSpeakReplies] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showMcpModal, setShowMcpModal] = useState(false);
+  const [scopedMcpToken, setScopedMcpToken] = useState<string | null>(null);
+  const [mcpTokenNote, setMcpTokenNote] = useState<string>("");
   const [groupShareLink, setGroupShareLink] = useState<string | null>(null);
+  const [approveModalId, setApproveModalId] = useState<string | null>(approveIdParam);
+  const [approveDetails, setApproveDetails] = useState<{
+    confirmation_id: string;
+    restaurant: CartState["restaurant"];
+    items: CartState["items"];
+    subtotal: number;
+    delivery_fee: number;
+    taxes: number;
+    total: number;
+    eta_minutes: number;
+    delivery_address: string;
+    user_budget: number;
+    requires_high_value_confirm: boolean;
+    exceeds_user_budget: boolean;
+    high_value_confirmation_id?: string | null;
+    budget_override_id?: string | null;
+  } | null>(null);
+  const [approveError, setApproveError] = useState<string | null>(null);
+  const [approveResult, setApproveResult] = useState<{
+    high_value_confirmation_id?: string | null;
+    budget_override_id?: string | null;
+  } | null>(null);
 
   const sseOrderRef = useRef<EventSource | null>(null);
 
@@ -285,6 +310,31 @@ export default function App() {
       refreshAll();
     }
   }, [token]);
+
+  useEffect(() => {
+    if (!token || !profile || !approveModalId) return;
+    if (profile.is_eval) {
+      setApproveDetails(null);
+      setApproveError("You are using an Instant Demo (eval/MCP) session. Log in or Sign up with a web account to approve pending confirmations.");
+      return;
+    }
+    setApproveError(null);
+    api
+      .getConfirmationDetails(approveModalId)
+      .then((res) => {
+        setApproveDetails(res);
+        if (res.high_value_confirmation_id || res.budget_override_id) {
+          setApproveResult({
+            high_value_confirmation_id: res.high_value_confirmation_id,
+            budget_override_id: res.budget_override_id,
+          });
+        }
+      })
+      .catch((err: unknown) => {
+        setApproveDetails(null);
+        setApproveError(err instanceof Error ? err.message : "Could not load confirmation details.");
+      });
+  }, [token, profile?.id, profile?.is_eval, approveModalId]);
 
   useEffect(() => {
     if (!token) return;
@@ -579,6 +629,12 @@ export default function App() {
             </div>
           </div>
 
+          {approveIdParam && (
+            <div className="pill" style={{ background: "rgba(245,158,11,0.14)", color: "#fcd34d" }}>
+              Log in with your Twiggy account to review and approve order confirmation {approveIdParam}.
+            </div>
+          )}
+
           <div style={{ display: "flex", gap: 6 }}>
             <button type="button" className={`btn sm ${authMode === "demo" ? "primary" : ""}`} onClick={() => setAuthMode("demo")}>
               Instant Demo Profile
@@ -681,7 +737,27 @@ export default function App() {
 
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <button className="btn sm" onClick={handleShareGroup}><Share2 size={14} /> Group Order</button>
-          <button className="btn sm" onClick={() => setShowMcpModal(true)}><KeyRound size={14} /> MCP Endpoint</button>
+          <button
+            className="btn sm"
+            onClick={async () => {
+              setShowMcpModal(true);
+              if (profile.is_eval) {
+                setScopedMcpToken(token);
+                setMcpTokenNote("Instant Demo session already uses a scoped MCP/eval token (cannot self-approve via REST /approve).");
+              } else {
+                try {
+                  const res = await api.getMcpToken();
+                  setScopedMcpToken(res.mcp_token);
+                  setMcpTokenNote("Scoped MCP bearer token (cannot self-approve orders over budget or ₹2,000 via REST /approve; approve via Web UI or MCP Elicitation).");
+                } catch {
+                  setScopedMcpToken(null);
+                  setMcpTokenNote("Unable to mint scoped MCP token.");
+                }
+              }
+            }}
+          >
+            <KeyRound size={14} /> MCP Endpoint
+          </button>
           <button className="btn sm" onClick={() => setShowProfileModal(true)}><UserIcon size={14} /> Profile</button>
           <button className="btn sm" onClick={handleLogout}><LogOut size={14} /> Sign Out</button>
         </div>
@@ -1144,8 +1220,13 @@ export default function App() {
           <div className="modal-card" style={{ maxWidth: 560 }}>
             <h3 style={{ margin: 0 }}>Remote MCP Server Connection</h3>
             <p style={{ margin: 0, fontSize: 13, color: "var(--muted)" }}>
-              Connect Claude Desktop, Cursor, or MCP Inspector over Streamable HTTP using your per-user Bearer token:
+              Connect Claude Desktop, Cursor, or MCP Inspector over Streamable HTTP using your per-user scoped MCP Bearer token:
             </p>
+            {mcpTokenNote && (
+              <div style={{ fontSize: 12, color: "var(--amber)", background: "rgba(245,158,11,0.1)", padding: "8px 10px", borderRadius: 8 }}>
+                {mcpTokenNote}
+              </div>
+            )}
             <pre style={{ background: "var(--bg)", padding: 12, borderRadius: 9, fontSize: 11.5, overflowX: "auto", border: "1px solid var(--border)" }}>
 {JSON.stringify(
   {
@@ -1153,7 +1234,7 @@ export default function App() {
       twiggy: {
         url: `${window.location.origin}/mcp`,
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${scopedMcpToken || "LOADING_MCP_TOKEN"}`,
         },
       },
     },
@@ -1165,14 +1246,159 @@ export default function App() {
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 className="btn primary"
+                disabled={!scopedMcpToken}
                 onClick={() => {
-                  navigator.clipboard?.writeText(token || "");
+                  if (scopedMcpToken) navigator.clipboard?.writeText(scopedMcpToken);
                 }}
               >
-                Copy Bearer Token
+                Copy MCP Token
               </button>
               <button className="btn" onClick={() => setShowMcpModal(false)}>Close</button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* HUMAN WEB APPROVAL MODAL (/?approve=...) */}
+      {approveModalId && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: 520 }}>
+            <h3 style={{ margin: 0 }}>Human Order Approval Required</h3>
+            <div style={{ fontSize: 12, color: "var(--muted)" }}>Confirmation ID: <code>{approveModalId}</code></div>
+
+            {approveError && <div className="pill danger">{approveError}</div>}
+
+            {approveDetails && (
+              <>
+                <div className="card" style={{ padding: 12 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 6 }}>{approveDetails.restaurant?.name}</div>
+                  {approveDetails.items.map((it) => (
+                    <div key={`${it.dish_id}-${it.added_by}`} style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                      <span>{it.name} × {it.quantity}</span>
+                      <span>₹{it.line_total}</span>
+                    </div>
+                  ))}
+                  <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "8px 0" }} />
+                  <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
+                    <span>Total (incl. fees & tax)</span>
+                    <span>₹{approveDetails.total}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                    Delivery to: {approveDetails.delivery_address} · ETA ~{approveDetails.eta_minutes} mins
+                  </div>
+                </div>
+
+                {(approveDetails.requires_high_value_confirm || approveDetails.exceeds_user_budget) && (
+                  <div className="pill danger" style={{ justifyContent: "flex-start" }}>
+                    Warning:{" "}
+                    {[
+                      approveDetails.requires_high_value_confirm ? "Order exceeds ₹2,000" : "",
+                      approveDetails.exceeds_user_budget ? `Order exceeds ₹${approveDetails.user_budget} budget` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" & ")}
+                  </div>
+                )}
+
+                {!approveResult ? (
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      className="btn primary"
+                      onClick={async () => {
+                        try {
+                          const res = await api.approveConfirmation(
+                            approveDetails.confirmation_id,
+                            approveDetails.requires_high_value_confirm,
+                            approveDetails.exceeds_user_budget
+                          );
+                          setApproveResult({
+                            high_value_confirmation_id: res.high_value_confirmation_id,
+                            budget_override_id: res.budget_override_id,
+                          });
+                        } catch (err: unknown) {
+                          setApproveError(err instanceof Error ? err.message : "Approval failed.");
+                        }
+                      }}
+                    >
+                      Approve & Issue Second Confirmation
+                    </button>
+                    <button
+                      className="btn"
+                      onClick={() => {
+                        setApproveModalId(null);
+                        window.history.replaceState({}, "", "/");
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div className="pill" style={{ background: "rgba(34,197,94,0.14)", color: "#86efac" }}>
+                      Human approval recorded! Pass these second confirmation ID(s) to place_order in MCP or place below:
+                    </div>
+                    <pre style={{ background: "var(--bg)", padding: 10, borderRadius: 8, fontSize: 12, overflowX: "auto", border: "1px solid var(--border)" }}>
+{JSON.stringify(
+  {
+    confirmation_id: approveDetails.confirmation_id,
+    ...(approveResult.high_value_confirmation_id ? { high_value_confirmation_id: approveResult.high_value_confirmation_id } : {}),
+    ...(approveResult.budget_override_id ? { budget_override_id: approveResult.budget_override_id } : {}),
+  },
+  null,
+  2
+)}
+                    </pre>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        className="btn primary"
+                        onClick={async () => {
+                          try {
+                            const placed = await api.placeOrder(
+                              approveDetails.confirmation_id,
+                              approveResult.high_value_confirmation_id,
+                              approveResult.budget_override_id
+                            );
+                            setActionBanner({ type: "ok", text: placed.message });
+                            setActiveOrder(placed.order);
+                            setOrders((prev) => [placed.order, ...prev]);
+                            setCart(await api.getCart());
+                            setApproveModalId(null);
+                            window.history.replaceState({}, "", "/");
+                          } catch (err: unknown) {
+                            setApproveError(err instanceof Error ? err.message : "Order placement failed.");
+                          }
+                        }}
+                      >
+                        Place Order Now
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => {
+                          setApproveModalId(null);
+                          window.history.replaceState({}, "", "/");
+                        }}
+                      >
+                        Done (Close)
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {!approveDetails && (
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setApproveModalId(null);
+                    window.history.replaceState({}, "", "/");
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

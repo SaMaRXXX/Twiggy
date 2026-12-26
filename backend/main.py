@@ -22,9 +22,11 @@ from backend.agent import run_agent_stream
 from backend.auth import (
     create_access_token,
     create_eval_user,
+    create_mcp_token,
     create_user_record,
     decode_user_id_from_token,
     get_current_user,
+    get_human_web_user,
     verify_password,
 )
 from backend.commerce import CommerceError
@@ -123,6 +125,12 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str, Any
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
     token = create_access_token(user)
     return {"ok": True, "token": token, "profile": serialize_user_profile(user)}
+
+
+@api_app.post("/api/auth/mcp-token")
+def issue_mcp_token(user: User = Depends(get_human_web_user)) -> dict[str, Any]:
+    """Mint a scoped MCP bearer token for external MCP clients (cannot self-approve via REST /approve)."""
+    return {"ok": True, "mcp_token": create_mcp_token(user), "token_use": "mcp"}
 
 
 @api_app.post("/api/eval/token")
@@ -278,11 +286,23 @@ def post_preview_order(user: User = Depends(get_current_user), db: Session = Dep
         raise _handle_commerce_error(exc) from exc
 
 
+@api_app.get("/api/orders/confirmations/{confirmation_id}")
+def get_confirmation_details(
+    confirmation_id: str,
+    user: User = Depends(get_human_web_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return commerce.get_confirmation_for_approval(db, user, confirmation_id=confirmation_id)
+    except CommerceError as exc:
+        raise _handle_commerce_error(exc) from exc
+
+
 @api_app.post("/api/orders/confirmations/{confirmation_id}/approve")
 def post_approve_confirmation(
     confirmation_id: str,
     body: ApproveConfirmationBody,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_human_web_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:

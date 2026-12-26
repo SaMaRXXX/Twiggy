@@ -43,8 +43,11 @@ Prompt instructions alone are vulnerable to indirect prompt injections inside me
 1. **Cart-Hash-Bound Confirmation (`confirmation_id`)**: `preview_order` hashes `(user_id, restaurant_id, sorted(dish_id, quantity), subtotal)` into `OrderConfirmation` with a 300s TTL. `place_order` validates ownership, expiry, unused state, and exact cart hash.
 2. **No MCP Self-Approval & No Address Parameter**:
    - MCP `place_order` does **not** expose `delivery_address` (preventing address hijacking like `221B Baker Street` over MCP) and does **not** accept a self-approval boolean (`high_value_confirmed=true`).
-   - Orders exceeding `user.default_budget` (`BUDGET_EXCEEDED`) or `₹2,000` (`HIGH_VALUE_APPROVAL_REQUIRED`) require server-minted second confirmation IDs (`budget_override_id`, `high_value_confirmation_id`), generated **only** via human approval in the web app (`POST /api/orders/confirmations/{id}/approve`), interactive **MCP Elicitation** (`ctx.elicit`), or a verified follow-up human confirmation turn in Genie web chat.
-3. **Whole-Message Confirmation Check + Turn Gate**: `agent.py` blocks `place_order` in the same turn as `preview_order`, and `is_exact_short_confirmation` rejects false positives such as `"don't order it"` or `"how long will it take to book?"` (no substring `"ok"` matching).
+   - Orders exceeding `user.default_budget` (`BUDGET_EXCEEDED`) or `₹2,000` (`HIGH_VALUE_APPROVAL_REQUIRED`) require server-minted second confirmation IDs (`budget_override_id`, `high_value_confirmation_id`), generated **only** via:
+     - Human approval in the logged-in web UI (`/?approve=<confirmation_id>` -> `POST /api/orders/confirmations/{id}/approve`), where JWT `token_use == "web"` (`is_eval == False`) is enforced so MCP/eval bearer tokens (`token_use == "mcp"`) receive `403 Forbidden`,
+     - Interactive **MCP Elicitation** (`ctx.elicit`), or
+     - A verified **second** explicit `"yes"` turn in Genie web chat (Turn 1 preview -> Turn 2 `"yes"` prompts high-value/budget warning -> Turn 3 `"yes"` places order).
+3. **Whole-Message Confirmation Check + Turn Gate**: `agent.py` blocks `place_order` in the same turn as `preview_order`, and `is_exact_short_confirmation` rejects questions (`"ok?"`, `"sure?"`, `"wait, is it ok for jain?"`) and substring false positives (`"ok"` in `"book"`).
 
 ---
 

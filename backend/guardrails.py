@@ -269,9 +269,13 @@ def sanitize_friend_name(name: str) -> str:
 
 
 def is_exact_short_confirmation(text: str | None) -> bool:
-    """Strict whole-message confirmation check; avoids false-positive substring matches like 'ok' in 'book'."""
+    """Strict whole-message confirmation check; rejects questions and substring matches like 'ok?' or 'ok' in 'book'."""
     if not text:
         return False
-    cleaned = re.sub(r"[^\w\s]", "", text.strip().lower())
+    raw = text.strip()
+    # Any question mark indicates clarification/uncertainty, never an affirmative order command
+    if "?" in raw or "\uff1f" in raw:
+        return False
+    cleaned = re.sub(r"[^\w\s]", "", raw.lower())
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned in AFFIRMATIVE_EXACT_MESSAGES

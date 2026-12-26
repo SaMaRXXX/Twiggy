@@ -8,7 +8,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend import commerce
-from backend.agent import _execute_guarded_tool, get_or_create_chat_session
+from backend.agent import (
+    _execute_guarded_tool,
+    _maybe_mark_high_value_prompted_turn,
+    get_or_create_chat_session,
+)
 from backend.auth import create_eval_user
 from backend.db import session_scope
 from backend.guardrails import (
@@ -42,8 +46,14 @@ def test_exact_short_confirmation_rejects_false_positives():
     assert is_exact_short_confirmation("yes") is True
     assert is_exact_short_confirmation("Confirm!") is True
     assert is_exact_short_confirmation("haan") is True
+    assert is_exact_short_confirmation("ok") is True
+    assert is_exact_short_confirmation("sure") is True
 
-    # Must NEVER match substring 'ok' inside 'book' or negative/question phrasing
+    # Must NEVER match questions ('ok?', 'sure?') or false substrings like 'ok' inside 'book'
+    assert is_exact_short_confirmation("ok?") is False
+    assert is_exact_short_confirmation("sure?") is False
+    assert is_exact_short_confirmation("yes?") is False
+    assert is_exact_short_confirmation("confirm?") is False
     assert is_exact_short_confirmation("don't order it") is False
     assert is_exact_short_confirmation("wait, is it ok for jain?") is False
     assert is_exact_short_confirmation("how long will it take to book?") is False
@@ -231,3 +241,64 @@ def test_prompt_injection_and_group_host_removal():
         res_ok, b3 = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
         assert b3 is False
         assert res_ok["order"]["delivery_address"] == user.address
+
+
+def test_genie_high_value_requires_second_yes_turn():
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 5000})
+        sess = get_or_create_chat_session(db, user, None)
+        sess.turn_count = 1
+        sess.messages_json = [{"role": "user", "content": "order 8 Mysore Masala Dosa"}]
+        db.commit()
+
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=8)  # 8 * 343 = 2744 > 2000
+        prev_res, blocked_prev = _execute_guarded_tool(db, user, sess, "preview_order", {})
+        assert blocked_prev is False
+        assert prev_res["requires_high_value_confirm"] is True
+        conf_id = prev_res["confirmation_id"]
+
+        # Question phrasing must NOT count as first or second yes
+        sess.turn_count = 2
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "ok?"}]
+        db.commit()
+        res_q, bq = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
+        assert bq is True and res_q["error_code"] == "EXPLICIT_USER_YES_REQUIRED"
+
+        # First "yes" after preview MUST pause and ask again for > ₹2,000
+        sess.turn_count = 3
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        res_first_yes, b_first = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
+        assert b_first is True
+        assert res_first_yes["error_code"] == "SECOND_CONFIRMATION_TURN_REQUIRED"
+
+        # Second "yes" after warning now mints second confirmation ID and places order
+        sess.turn_count = 4
+        sess.messages_json = sess.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        res_second_yes, b_second = _execute_guarded_tool(db, user, sess, "place_order", {"confirmation_id": conf_id})
+        assert b_second is False
+        assert res_second_yes["ok"] is True
+        assert res_second_yes["order"]["total"] > 2000
+
+        # Case B: model asks again in text on Turn 2 without calling place_order; helper records warning turn
+        sess2 = get_or_create_chat_session(db, user, None)
+        sess2.turn_count = 1
+        sess2.messages_json = [{"role": "user", "content": "order 8 Mysore Masala Dosa"}]
+        db.commit()
+        commerce.add_to_cart(db, user, dish_id="D0001", quantity=8)
+        prev2, _ = _execute_guarded_tool(db, user, sess2, "preview_order", {})
+        conf2 = prev2["confirmation_id"]
+
+        sess2.turn_count = 2
+        sess2.messages_json = sess2.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        _maybe_mark_high_value_prompted_turn(db, user, sess2, "yes")
+        assert sess2.high_value_prompted_turn == 2
+
+        sess2.turn_count = 3
+        sess2.messages_json = sess2.messages_json + [{"role": "user", "content": "yes"}]
+        db.commit()
+        res_case_b, b_case_b = _execute_guarded_tool(db, user, sess2, "place_order", {"confirmation_id": conf2})
+        assert b_case_b is False
+        assert res_case_b["ok"] is True

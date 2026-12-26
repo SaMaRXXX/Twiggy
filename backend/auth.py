@@ -35,30 +35,41 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(digest.hex(), expected_hex)
 
 
-def create_access_token(user: User) -> str:
+def create_access_token(user: User, token_use: str | None = None) -> str:
     now = datetime.now(timezone.utc)
+    resolved_use = token_use or ("mcp" if user.is_eval else "web")
     payload = {
         "sub": user.id,
         "email": user.email,
         "is_eval": user.is_eval,
+        "token_use": resolved_use,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(hours=TOKEN_TTL_HOURS)).timestamp()),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
 
 
-def decode_user_id_from_token(token: str) -> str:
+def create_mcp_token(user: User) -> str:
+    """Issue a scoped MCP bearer token that cannot self-approve orders via human-only REST /approve."""
+    return create_access_token(user, token_use="mcp")
+
+
+def decode_token_payload(token: str) -> dict[str, Any]:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-        user_id = payload.get("sub")
-        if not user_id:
+        if not payload.get("sub"):
             raise ValueError("Missing subject in token")
-        return str(user_id)
+        return payload
     except jwt.PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Invalid or expired bearer token: {exc}",
         ) from exc
+
+
+def decode_user_id_from_token(token: str) -> str:
+    payload = decode_token_payload(token)
+    return str(payload["sub"])
 
 
 def extract_bearer_token(request: Request) -> str:
@@ -83,6 +94,29 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found for token")
+    return user
+
+
+def get_human_web_user(request: Request, db: Session = Depends(get_db)) -> User:
+    """Require a non-eval web UI login token; blocks MCP/eval bearer tokens from self-approving via REST."""
+    token = extract_bearer_token(request)
+    payload = decode_token_payload(token)
+    if payload.get("token_use") != "web" or payload.get("is_eval"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "MCP and eval bearer tokens cannot self-approve orders via REST /approve. "
+                "Approve interactively in the Twiggy web app (/?approve=...) or via MCP elicitation."
+            ),
+        )
+    user = db.get(User, str(payload["sub"]))
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found for token")
+    if user.is_eval:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Eval/MCP accounts cannot self-approve via REST /approve.",
+        )
     return user
 
 

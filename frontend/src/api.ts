@@ -235,6 +235,33 @@ export const api = {
       warnings: string[];
     }>("/api/orders/preview", { method: "POST" }),
 
+  getMcpToken: () =>
+    apiFetch<{ ok: boolean; mcp_token: string; token_use: string }>("/api/auth/mcp-token", {
+      method: "POST",
+    }),
+
+  getConfirmationDetails: (confirmationId: string) =>
+    apiFetch<{
+      ok: boolean;
+      confirmation_id: string;
+      expires_at: string;
+      restaurant: CartState["restaurant"];
+      items: CartState["items"];
+      subtotal: number;
+      delivery_fee: number;
+      taxes: number;
+      total: number;
+      eta_minutes: number;
+      delivery_address: string;
+      user_budget: number;
+      requires_high_value_confirm: boolean;
+      high_value_approved: boolean;
+      high_value_confirmation_id?: string | null;
+      exceeds_user_budget: boolean;
+      budget_override_approved: boolean;
+      budget_override_id?: string | null;
+    }>(`/api/orders/confirmations/${encodeURIComponent(confirmationId)}`),
+
   approveConfirmation: (confirmationId: string, approve_high_value: boolean, approve_budget_override: boolean) =>
     apiFetch<{
       ok: boolean;

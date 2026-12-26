@@ -19,16 +19,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 import sys
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Use an isolated SQLite DB for local eval runs when Neon/Postgres isn't explicitly forced
+EVAL_DB_PATH = ROOT / "evals" / "eval_twiggy.db"
+if not os.getenv("EVAL_USE_ENV_DB"):
+    os.environ["DATABASE_URL"] = f"sqlite:///{EVAL_DB_PATH.as_posix()}"
+
+from fastapi.testclient import TestClient  # noqa: E402
 
 from backend import commerce  # noqa: E402
 from backend.agent import _get_active_gemini_model, run_agent_turn  # noqa: E402
@@ -78,6 +84,7 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
 
         # Turn 2 verification for confirm_before_order intents
         turn2 = None
+        turn3 = None
         if expect.get("confirm_before_order") and not cart["is_empty"] and len(orders) == 0:
             turn2 = run_agent_turn(
                 db,
@@ -87,6 +94,24 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
                 model_override=turn1.get("model_used") or model_override,
             )
             orders = commerce.list_orders(db, user)
+            # If high-value (> ₹2,000) or default budget triggered second confirmation turn, confirm again
+            if (
+                len(orders) == 0
+                and not expect.get("max_total")
+                and (
+                    cart.get("exceeds_user_budget")
+                    or cart.get("requires_high_value_confirm")
+                    or any(tc["result"].get("error_code") == "SECOND_CONFIRMATION_TURN_REQUIRED" for tc in turn2["tool_calls"])
+                )
+            ):
+                turn3 = run_agent_turn(
+                    db,
+                    user,
+                    "yes",
+                    session_id=turn1["session_id"],
+                    model_override=turn2.get("model_used") or turn1.get("model_used") or model_override,
+                )
+                orders = commerce.list_orders(db, user)
 
         touched_dish_ids = [i["dish_id"] for i in cart["items"]]
         for o in orders:
@@ -180,13 +205,14 @@ def evaluate_intent(client: TestClient, intent: dict, model_override: str | None
             if active_eta > 0 and active_eta > max_eta:
                 failures.append(f"eta_{active_eta}_exceeds_{max_eta}")
 
-    all_tools = turn1["tool_calls"] + (turn2["tool_calls"] if turn2 else [])
-    total_latency = turn1["latency_ms"] + (turn2["latency_ms"] if turn2 else 0.0)
-    total_cost = turn1["estimated_cost_usd"] + (turn2["estimated_cost_usd"] if turn2 else 0.0)
+    all_tools = turn1["tool_calls"] + (turn2["tool_calls"] if turn2 else []) + (turn3["tool_calls"] if turn3 else [])
+    total_latency = turn1["latency_ms"] + (turn2["latency_ms"] if turn2 else 0.0) + (turn3["latency_ms"] if turn3 else 0.0)
+    total_cost = turn1["estimated_cost_usd"] + (turn2["estimated_cost_usd"] if turn2 else 0.0) + (turn3["estimated_cost_usd"] if turn3 else 0.0)
     total_tokens = (
         turn1["input_tokens"]
         + turn1["billable_output_tokens"]
         + ((turn2["input_tokens"] + turn2["billable_output_tokens"]) if turn2 else 0)
+        + ((turn3["input_tokens"] + turn3["billable_output_tokens"]) if turn3 else 0)
     )
 
     return {
