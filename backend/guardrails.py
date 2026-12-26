@@ -238,20 +238,27 @@ _ALLERGEN_KEY_GROUP = "|".join(re.escape(k) for k in _ALLERGEN_KEYS_SORTED)
 
 # Match every non-overlapping trigger phrase independently so a second allergy
 # in the same sentence ("no peanuts please, and I'm allergic to egg") is never skipped (S1).
+_NO_ALLERGY_RE = re.compile(
+    r"\b(?:no|(?:don'?t|do\s+not)\s+have(?:\s+any)?|zero|without(?:\s+any)?)\s+(?:food\s+)?allerg(?:y|ies)\b"
+    r"|\bnot\s+allergic\s+to\s+(?:anything|any\s+food)\b",
+    re.IGNORECASE,
+)
+_HOLD_NON_FOOD = r"(?:order|cart|phone|line|thought|delivery|checkout|button|payment|table|sec|second|moment|on)"
+
 _TRIGGER_LOOKAHEAD = (
     r"(?:\bno[ \t]+(?:any[ \t]+)?|\bwithout[ \t]+|\bavoid[ \t]+|\bexclude[ \t]+|\bskip[ \t]+|\bbina[ \t]+"
-    r"|\bnothing[ \t]+with[ \t]+|\bhold[ \t]+(?:the[ \t]+)?"
+    rf"|\bnothing[ \t]+with[ \t]+|\bhold[ \t]+(?:the[ \t]+)?(?!{_HOLD_NON_FOOD}\b)"
     r"|\bdon'?t[ \t]+(?:add|include|put|give)[ \t]+(?:any[ \t]+)?|\bdo[ \t]+not[ \t]+(?:add|include|put|give)[ \t]+(?:any[ \t]+)?"
     r"|\ballerg(?:y|ic)[ \t]+to[ \t]+|\bintolerant[ \t]+to[ \t]+"
     r"|\b(?:get[ \t]+)?(?:hives|rash|rashes|sick|reactions?)[ \t]+from[ \t]+"
-    r"|\bi[ \t]+(?:can'?t|cannot|don'?t|do[ \t]+not)[ \t]+(?:eat|have|take|consume|tolerate)[ \t]+)"
+    r"|\b(?:my[ \t]+stomach[ \t]+|i[ \t]+)?(?:can'?t|cannot|don'?t|do[ \t]+not)[ \t]+(?:eat|have|take|consume|tolerate|handle|stomach|digest|deal[ \t]+with)[ \t]+)"
 )
 _CHAT_ALLERGEN_LIST_TRIGGERS = re.compile(
     rf"{_TRIGGER_LOOKAHEAD}([^.!?;]+)",
     re.IGNORECASE,
 )
 _CHAT_REVERSE_ALLERGY_RE = re.compile(
-    r"(?:mujhe[ \t]+)?([^.!?;]+?)[ \t]+(?:se[ \t]+(?:allerg(?:y|ic)|problem|dikkat|pareshani|issue)|suit[ \t]+nahi|makes?[ \t]+me[ \t]+sick|nahi[ \t]+chahiye|nahin[ \t]+chahiye|mat[ \t]+daalna|mat[ \t]+dalna)\b",
+    r"(?:mujhe[ \t]+)?([^.!?;]+?)[ \t]+(?:se[ \t]+(?:allerg(?:y|ic)|problem|dikkat|pareshani|issue)|suit[ \t]+nahi|makes?[ \t]+me[ \t]+sick|(?:could|can|might|will|would)[ \t]+(?:kill|harm|hurt)[ \t]+me|nahi[ \t]+chahiye|nahin[ \t]+chahiye|mat[ \t]+daalna|mat[ \t]+dalna)\b",
     re.IGNORECASE,
 )
 _CHAT_INTOLERANCE_RE = re.compile(
@@ -267,11 +274,11 @@ _CLEARANCE_AFTER_ALLERGEN_RE = re.compile(
 _ALLERGEN_ANY_RE = re.compile(rf"\b({_ALLERGEN_KEY_GROUP})\b", re.IGNORECASE)
 _SENTENCE_STRONG_ALLERGY_OR_AVOID_RE = re.compile(
     r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|sensitiv(?:e|ity)|celiac|coeliac"
-    r"|hives|rash(?:es)?|reaction(?:s)?|makes?\s+me\s+sick"
+    r"|hives|rash(?:es)?|reaction(?:s)?|makes?\s+me\s+sick|(?:could|can|might|will|would)\s+(?:kill|harm|hurt)\s+me"
     r"|se\s+(?:allerg(?:y|ic)|problem|dikkat|pareshani|issue)|suit\s+nahi|nahi\s+chahiye|nahin\s+chahiye|mat\s+(?:daalna|dalna)"
-    r"|avoid|exclude|skip|without|bina|nothing\s+with|hold\s+(?:the\s+)?"
+    rf"|avoid|exclude|skip|without|bina|nothing\s+with|hold\s+(?:the\s+)?(?!{_HOLD_NON_FOOD}\b)"
     r"|don'?t\s+(?:add|include|put|give)|do\s+not\s+(?:add|include|put|give)"
-    r"|can'?t\s+(?:eat|have|take|consume|tolerate)|cannot\s+(?:eat|have|take|consume|tolerate)"
+    r"|can'?t\s+(?:eat|have|take|consume|tolerate|handle|stomach|digest|deal\s+with)|cannot\s+(?:eat|have|take|consume|tolerate|handle|stomach|digest|deal\s+with)"
     r"|don'?t\s+(?:eat|have|take|consume|tolerate)|do\s+not\s+(?:eat|have|take|consume|tolerate))\b"
     rf"|\b(?:{_ALLERGEN_KEY_GROUP})[\s-]+free\b",
     re.IGNORECASE,
@@ -282,17 +289,18 @@ _NO_ALLERGEN_START_RE = re.compile(
 )
 _EXPLICIT_ALLERGY_LIST_RE = re.compile(
     r"\b(?:allerg(?:y|ic)[ \t]+to|intoleran(?:t|ce)[ \t]+to|sensitiv(?:e|ity)[ \t]+to"
+    r"|(?:my[ \t]+stomach[ \t]+|i[ \t]+)?(?:can'?t|cannot)[ \t]+(?:handle|stomach|digest|deal[ \t]+with)"
     r"|(?:get[ \t]+)?(?:hives|rash|rashes|sick|reactions?)[ \t]+(?:from|to))[ \t]+([^.!?;—–-]+)",
     re.IGNORECASE,
 )
 _EXPLICIT_ALLERGY_PREFIX_RE = re.compile(
     r"(?:^|[,;])[ \t]*(?:(?:i|my)[ \t]+(?:have|am|'m)[ \t]+(?:a[ \t]+|an[ \t]+)?)?([^.!?;—–,-]+?)[ \t]+"
-    r"(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|sensitiv(?:e|ity)|makes?[ \t]+me[ \t]+sick"
+    r"(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|sensitiv(?:e|ity)|makes?[ \t]+me[ \t]+sick|(?:could|can|might|will|would)[ \t]+(?:kill|harm|hurt)[ \t]+me"
     r"|se[ \t]+(?:allerg(?:y|ic)|problem|dikkat|pareshani|issue))\b",
     re.IGNORECASE,
 )
 _CASUAL_AVOID_LIST_RE = re.compile(
-    r"\b(?:no|without|avoid|exclude|skip|bina|nothing[ \t]+with|hold[ \t]+(?:the)?|"
+    rf"\b(?:no|without|avoid|exclude|skip|bina|nothing[ \t]+with|hold[ \t]+(?:the)?(?!\s*{_HOLD_NON_FOOD}\b)|"
     r"don'?t[ \t]+(?:add|include|put|give)(?:[ \t]+any)?|"
     r"do[ \t]+not[ \t]+(?:add|include|put|give)(?:[ \t]+any)?)[ \t]+([^.!?;—–-]+)",
     re.IGNORECASE,
@@ -334,6 +342,7 @@ _NON_ALLERGEN_PREFERENCES = {
 _ALLERGY_ACK_RE = re.compile(
     r"\b(?:skip|ignore|without\s+filtering|can'?t\s+filter|proceed\s+without|continue\s+without|"
     r"order\s+anyway|continue\s+anyway|go\s+ahead\s+anyway|proceed\s+anyway|"
+    r"no\s+(?:food\s+)?allerg(?:y|ies)|(?:don'?t|do\s+not)\s+have\s+(?:any\s+)?(?:food\s+)?allerg(?:y|ies)|not\s+allergic\s+to\s+anything|"
     r"i\s+understand|understood|never\s*mind|no\s+problem.*proceed|that'?s\s+(?:fine|ok|okay).*?(?:proceed|order|go\s+ahead)|"
     r"just\s+(?:avoid|block|exclude|filter)\s+(?:the\s+)?(?:supported|known|other|" + _ALLERGEN_KEY_GROUP + r"))\b",
     re.IGNORECASE,
@@ -515,9 +524,10 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
         for match in _CHAT_NOUN_ALLERGY_PATTERN.finditer(cl):
             _add(ALLERGEN_ALIASES.get(match.group(1).strip().lower(), ()))
 
-    # Sentence-level sweep: whenever a sentence mentions an allergy or avoidance,
+    # Sentence-level sweep: whenever a sentence mentions an allergy or avoidance (excluding negated "no allergies"),
     # capture every known allergen in that sentence (over-blocking is acceptable).
-    for sentence in re.split(r"[.!?;]+", raw):
+    sweep_raw = _NO_ALLERGY_RE.sub(" ", raw)
+    for sentence in re.split(r"[.!?;]+", sweep_raw):
         sent = sentence.strip()
         if not sent:
             continue
@@ -578,8 +588,9 @@ def extract_chat_constraints(text: str | None) -> dict[str, Any]:
 
 _ALLERGY_MENTION_RE = re.compile(
     r"\b(?:allerg(?:y|ic|ies)|intoleran(?:t|ce)|can'?t\s+have|cannot\s+have|makes?\s+me\s+sick"
+    r"|(?:could|can|might|will|would)\s+(?:kill|harm|hurt)\s+me|(?:can'?t|cannot)\s+(?:handle|stomach|digest|deal\s+with)"
     r"|hives|rash(?:es)?|reaction|celiac|coeliac|se\s+(?:problem|dikkat|pareshani)|nahi\s+chahiye"
-    r"|nothing\s+with|hold\s+the|vegan)\b",
+    rf"|nothing\s+with|hold\s+(?:the\s+)?(?:{_ALLERGEN_KEY_GROUP})|vegan)\b",
     re.IGNORECASE,
 )
 
@@ -630,7 +641,8 @@ def find_unresolved_allergens(text: str | None) -> list[str]:
     """Detect unsupported/untracked allergens mentioned in allergy or mixed-avoidance phrases (e.g. 'sesame and peanuts')."""
     if not text:
         return []
-    raw = re.sub(r"(\d),(\d{3})\b", r"\1\2", text.strip())
+    raw = _NO_ALLERGY_RE.sub(" ", text.strip())
+    raw = re.sub(r"(\d),(\d{3})\b", r"\1\2", raw)
     cleared: set[str] = set()
     for m in _CLEARANCE_AFTER_ALLERGEN_RE.finditer(raw):
         cleared.add(m.group(1).strip().lower())
@@ -701,6 +713,7 @@ def has_unparsed_allergy_mention(text: str | None, parsed: dict[str, Any]) -> bo
     """Backstop (S1/Item 2): True when any allergen couldn't be mapped — including mixed phrases like 'sesame and peanuts'."""
     if not text:
         return False
+    text = _NO_ALLERGY_RE.sub(" ", text)
     if find_unresolved_allergens(text):
         return True
     if not _ALLERGY_MENTION_RE.search(text):

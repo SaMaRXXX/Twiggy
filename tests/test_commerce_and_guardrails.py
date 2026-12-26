@@ -835,3 +835,58 @@ def test_record_chat_constraints_can_only_lower_caps():
         assert sess.session_max_total == 600
         assert sess.session_max_item_price == 400
         assert sess.session_max_eta_minutes == 30
+
+
+def test_no_allergies_hold_order_and_extra_phrasings():
+    # Negated allergy mentions and non-food "hold the ..." MUST NOT flag unresolved allergies
+    for safe_msg in (
+        "I have no allergies",
+        "I don't have any food allergies",
+        "I am not allergic to anything",
+        "no allergies, go ahead",
+        "Hold the order for a moment",
+        "hold the cart",
+        "hold the phone",
+    ):
+        parsed = extract_chat_constraints(safe_msg)
+        assert has_unparsed_allergy_mention(safe_msg, parsed) is False, f"False positive on: {safe_msg}"
+
+    # "hold the cheese" and extra severe/intolerance phrasings STILL parse cleanly
+    assert "dairy" in extract_chat_constraints("hold the cheese")["allergens"]
+    assert "peanut" in extract_chat_constraints("Peanuts could kill me")["allergens"]
+    assert "dairy" in extract_chat_constraints("My stomach can't handle milk")["allergens"]
+    exc_parsed = extract_chat_constraints("I have no allergies, except I'm allergic to peanuts")
+    assert "peanut" in exc_parsed["allergens"]
+
+    with session_scope() as db:
+        user, _ = create_eval_user(db, {"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 600})
+        sess = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess, "I have no allergies")
+        assert sess.unresolved_allergy_pending is False
+        assert sess.session_allergens == []
+
+        _update_session_constraints(db, sess, "Hold the order for a moment")
+        assert sess.unresolved_allergy_pending is False
+
+        _update_session_constraints(db, sess, "I have no allergies, I am vegetarian")
+        assert sess.unresolved_allergy_pending is False
+        assert sess.session_diet == "veg"
+
+        # If unspecified unresolved flag is set, "yes" MUST NOT clear it, while "none" / "no allergies, go ahead" DO
+        sess_u = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess_u, "I have a food allergy")
+        assert sess_u.unresolved_allergy_pending is True
+        _update_session_constraints(db, sess_u, "yes")
+        assert sess_u.unresolved_allergy_pending is True
+        _update_session_constraints(db, sess_u, "none")
+        assert sess_u.unresolved_allergy_pending is False
+
+        sess_u2 = get_or_create_chat_session(db, user, None)
+        _update_session_constraints(db, sess_u2, "I have a food allergy")
+        assert sess_u2.unresolved_allergy_pending is True
+        _update_session_constraints(db, sess_u2, "no allergies, go ahead")
+        assert sess_u2.unresolved_allergy_pending is False
+
+        # record_chat_constraints explicitly reports session-only scope (never claims profile updated)
+        res_scope, blocked = _execute_guarded_tool(db, user, sess_u2, "record_chat_constraints", {"allergens": ["peanut"]})
+        assert blocked is False and res_scope["scope"] == "current_chat_session_only"
